@@ -20,11 +20,7 @@ def parse_drive_folder_id(link: str) -> str:
         match = re.search(pattern, link)
         if match:
             return match.group(1)
-<<<<<<< ours
-    raise ValueError("Google DriveフォルダIDをリンクから抽出できませんでした。")
-=======
     raise ValueError("Could not extract a Google Drive folder ID from the provided link.")
->>>>>>> theirs
 
 
 def maybe_mount_drive(enable_mount: bool) -> None:
@@ -35,22 +31,14 @@ def maybe_mount_drive(enable_mount: bool) -> None:
 
         drive.mount("/content/drive")
     except Exception as exc:
-<<<<<<< ours
-        print(f"[WARN] Driveマウントをスキップしました: {exc}")
-=======
         print(f"[WARN] Skipped Drive mount: {exc}")
->>>>>>> theirs
 
 
 def download_drive_folder(link: str, download_dir: Path) -> None:
     try:
         import gdown  # type: ignore
     except ImportError as exc:
-<<<<<<< ours
-        raise ImportError("gdown が必要です。Colabで `pip install gdown` を実行してください。") from exc
-=======
         raise ImportError("gdown is required. Run `pip install gdown` in Colab.") from exc
->>>>>>> theirs
 
     folder_id = parse_drive_folder_id(link)
     normalized = f"https://drive.google.com/drive/folders/{folder_id}"
@@ -106,15 +94,6 @@ def export_results(repo_root: Path, out_dir: Path) -> Path:
 
 
 def main() -> None:
-<<<<<<< ours
-    parser = argparse.ArgumentParser(description="Driveフォルダリンクから画像を取得して一括解析")
-    parser.add_argument("--drive-folder-link", required=True, help="Google Driveフォルダリンク")
-    parser.add_argument("--repo-root", default=".", help="このリポジトリのルート")
-    parser.add_argument("--download-dir", default="/content/condensate_input", help="ダウンロード先")
-    parser.add_argument("--output-dir", default="/content/drive/MyDrive/condensate_outputs", help="結果保存先")
-    parser.add_argument("--watershed", action="store_true", help="watershed版スクリプトを使う")
-    parser.add_argument("--mount-drive", action="store_true", help="/content/drive をマウント")
-=======
     parser = argparse.ArgumentParser(description="Batch analysis from a Google Drive folder link")
     parser.add_argument("--drive-folder-link", required=True, help="Google Drive folder link")
     parser.add_argument("--repo-root", default=".", help="Repository root")
@@ -122,7 +101,6 @@ def main() -> None:
     parser.add_argument("--output-dir", default="/content/drive/MyDrive/condensate_outputs", help="Output directory")
     parser.add_argument("--watershed", action="store_true", help="Use watershed scripts")
     parser.add_argument("--mount-drive", action="store_true", help="Mount /content/drive")
->>>>>>> theirs
     args = parser.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
