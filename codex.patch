@@ -1,0 +1,1541 @@
+ (cd "$(git rev-parse --show-toplevel)" && git apply --3way <<'EOF' 
+diff --git a/README.md b/README.md
+index d57215bdc83a12a34c98ea1e1bfd2b8511a77987..eed76a122908394843fcc585fac76704ba779794 100644
+--- a/README.md
++++ b/README.md
+@@ -1,189 +1,135 @@
+ # Condensate-Detection
+ 
+-Python scripts for detecting condensates (blob-like objects) in fluorescence microscopy images using edge-based thresholding, then exporting measurements such as area, equivalent diameter, and eccentricity.
++Python tools for detecting condensates (blob-like fluorescent objects) in microscopy images. The repository now has one shared implementation, `condensate_detection.py`, plus the original script names as backward-compatible wrappers.
+ 
+-## 1) Input
++## Supported inputs
+ 
+-This repository provides two pipelines: **ND2** and **TIFF**.
++- Nikon ND2: `.nd2`
++- TIFF-like images: `.tif`, `.tiff`
++- JPEG2000-like images: `.jp2`, `.j2k`, `.jpf`, `.jpx` when the installed `imageio` backend can decode them
+ 
+-- ND2 input (Nikon `.nd2`)
+-  - `edgeDetect_noSegmentation.py` (no watershed)
+-  - `edge_detectCondensates.py` (with watershed)
+-- TIFF input (`.tif` / `.tiff`)
+-  - `forTifs/tif_edgeDetect_noSegmentation.py` (no watershed)
+-  - `forTifs/tif_edge_detectCondensates.py` (with watershed)
++ND2 files are read directly; ND2-to-TIFF conversion is not required.
+ 
+-### Format notes
++## Main commands
+ 
+-- ND2 scripts read files directly via `ND2Reader(fn)`, so **ND2 → TIFF conversion is not required**.
+-- TIFF scripts read via `imageio.imread(fn)`, so any image that your `imageio` backend can decode as TIFF can be processed.
++### Unified CLI
+ 
+-## 2) Output
+-
+-Each run mainly generates the following under `_figs/`:
+-
+-- `*_data.csv`: per-object measurements
+-  - Label
+-  - Areas (pix^2)
+-  - Mean Intensity
+-  - Equivalent Diameter (micron)
+-  - Eccentricity
+-  - BBox coords (pix)
+-- `*_compimg.png`: diagnostic overlay image (red boundaries + label IDs)
+-- `*_runvalues.csv`: run parameters (threshold mode, sigma, scale, etc.)
+-
+-## 3) Minimal commands
+-
+-### Single file
+-
+-- ND2 (no watershed)
+-```bash
+-python edgeDetect_noSegmentation.py path/to/image.nd2
+-```
+-
+-- ND2 (with watershed)
+-```bash
+-python edge_detectCondensates.py path/to/image.nd2
+-```
+-
+-- TIFF (no watershed)
+ ```bash
+-python forTifs/tif_edgeDetect_noSegmentation.py path/to/image.tif
++python condensate_detection.py path/to/image.nd2
++python condensate_detection.py path/to/image.tif --pix-micron 0.070556640625
++python condensate_detection.py path/to/image.nd2 --watershed
+ ```
+ 
+-- TIFF (with watershed)
+-```bash
+-python forTifs/tif_edge_detectCondensates.py path/to/image.tif
+-```
++### Backward-compatible wrappers
+ 
+-### 8 random files from a folder
+-
+-- ND2 batch:
+ ```bash
+-bash runDetectRandom8files_condensates.sh
++python edgeDetect_noSegmentation.py path/to/image.nd2
++python edge_detectCondensates.py path/to/image.nd2
++python forTifs/tif_edgeDetect_noSegmentation.py path/to/image.tif --pix-micron 0.070556640625
++python forTifs/tif_edge_detectCondensates.py path/to/image.tif --pix-micron 0.070556640625
+ ```
+ 
+-- TIFF batch (with caveat):
+-```bash
+-bash forTifs/runt_DetectRandom8files_condensates.sh
++The watershed wrappers automatically pass `--watershed` to the shared pipeline.
++
++## Common options
++
++```text
++--watershed                 Split nearby objects with marker watershed
++--output-dir _figs          Output directory
++--clear-output              Remove the output directory before this run
++--sigma 2.5                 Gaussian smoothing sigma
++--threshold otsu            Edge threshold: otsu, yen, or tri
++--dilation-radius 5         Disk radius for binary dilation after edge filling
++--watershed-footprint 30    Square footprint size for local peak detection
++--peak-merge-radius 20      Disk radius for merging nearby watershed peaks
++--pix-micron VALUE          Pixel size in microns; overrides metadata/defaults
++--channel INDEX             Channel index for multichannel arrays
++--z-index INDEX             Z/slice index for stacks
++--frame-index INDEX         ND2/time-series frame index, default 0
+ ```
+ 
+-> Note: `forTifs/runt_DetectRandom8files_condensates.sh` currently uses `ls *.nd2`, which is inconsistent for TIFF workflows. Update it to `*.tif`/`*.tiff` for TIFF batch runs.
+-
+-## 4) Where key parameters are defined
+-
+-All scripts define user-tunable parameters near the top of `main()`.
+-
+-### Shared parameters (ND2 / TIFF)
+-
+-- `dil_s`: dilation radius for binary mask (`morphology.disk(dil_s)`)
+-- `sigma_val`: Gaussian smoothing sigma
+-- `thresh`: threshold type (`'otsu'`, `'yen'`, `'tri'`)
+-
+-### Watershed-only parameters
+-
+-- `footprint=np.ones((30, 30))`: neighborhood for local maxima detection
+-- `min_s`: dilation size for peak merging (`morphology.disk(min_s)`)
+-
+-### Pixel-to-micron scale
+-
+-- ND2 scripts: auto-read from `img.metadata['pixel_microns']`
+-- TIFF scripts: manual constant `pix_micron = 0.070556640625` (must be adjusted to your microscope settings)
+-
+-### Run logging
++## Output
+ 
+-These values are saved to `*_runvalues.csv` for reproducibility.
++Each run writes the following files under `_figs/` by default:
+ 
+-## 5) Typical failure causes (dependencies, paths, formats)
+-
+-### Missing dependencies
+-
+-- `ModuleNotFoundError: nd2reader` for ND2 pipeline
+-- Missing packages such as `scikit-image`, `scipy`, `pandas`, `matplotlib`, `imageio`
+-
+-### Path / working directory issues
+-
+-- Running without an input argument exits immediately (`Need to specify file...`)
+-- Wrong relative path to input file
+-- Batch scripts rely on `ls *.xxx` in the current directory; running from the wrong directory can yield zero files
+-
+-### File format / content issues
+-
+-- Passing TIFF to ND2 script or ND2 to TIFF script
+-- ND2 code path uses `img[0]`, which is effectively a 2D-frame assumption for some ND2 layouts
+-- In TIFF scripts, incorrect `pix_micron` causes wrong micron-converted measurements
+-
+-### Library compatibility issues
++- `*_data.csv`: per-object measurements
++  - Label
++  - Areas (pix^2)
++  - Mean Intensity
++  - Equivalent Diameter (pix)
++  - Eccentricity
++  - Centroid row/col (pix)
++  - BBox coords (pix)
++  - Area (micron^2), when pixel size is known
++  - Equivalent Diameter (micron), when pixel size is known
++- `*_compimg.png`: diagnostic overlay image with red boundaries and label IDs
++- `*_runvalues.csv`: parameters and selected image-plane metadata
+ 
+-- The code uses older `scikit-image` call styles such as `binary_dilation(..., selem=...)`; newer versions may expect `footprint=`.
++For ND2 input, the pipeline tries to read `pixel_microns` from ND2 metadata. For TIFF/JPEG2000 input, pass `--pix-micron` when micron-based measurements are needed.
+ 
+-## Is ND2 → TIFF conversion required?
++## Algorithm summary
+ 
+-**No (not required).**
++The default segmentation path is intentionally close to the original pipeline:
+ 
+-- ND2 scripts read `.nd2` directly with `ND2Reader`.
+-- Convert only if your workflow/tools require TIFF.
++1. Convert the selected image plane to floating point for processing.
++2. Gaussian smooth the image.
++3. Compute Sobel edge magnitude.
++4. Threshold edges with Otsu, Yen, or Triangle thresholding.
++5. Skeletonize the edge mask.
++6. Fill holes.
++7. Binary open and dilate the mask.
++8. Label connected components.
+ 
+-## Does JPEG2000 work?
++With `--watershed`, the mask from steps 1-7 is kept, but labels are split by a marker watershed. Bright intensity peaks inside the mask are found with `peak_local_max`, nearby peaks are merged, and watershed is run on negative smoothed intensity so bright condensate centers act as basins.
+ 
+-**Conditionally, not guaranteed.**
++Major changes from the original scripts:
+ 
+-- TIFF pipeline uses `imageio.imread(fn)`, so JPEG2000 (`.jp2`, etc.) only works if the runtime backend can decode it.
+-- This repository has no explicit JPEG2000-specific decoder configuration or tests.
+-- If decoding fails, convert to TIFF first.
++- One shared implementation prevents ND2/TIFF script drift.
++- Modern `scikit-image` `footprint=` calls replace deprecated `selem=` calls.
++- TIFF scripts no longer require `nd2reader` merely to start.
++- TIFF pixel size is no longer hard-coded; pass `--pix-micron` instead.
++- Area in µm² and centroids are included when applicable.
++- Multichannel/stack inputs can be selected with `--channel`, `--z-index`, and `--frame-index`.
++- Empty detections and unknown pixel sizes produce warnings instead of silent misleading measurements.
+ 
+-## Dependencies
++## Batch examples
+ 
+-Use:
++ND2, up to 8 random files in the current directory:
+ 
+ ```bash
+-pip install -r requirements.txt
++bash runDetectRandom8files_condensates.sh
+ ```
+ 
+-Or manually:
++TIFF, up to 8 random files in the current directory:
+ 
+ ```bash
+-pip install numpy pandas scipy scikit-image matplotlib imageio nd2reader gdown
++bash forTifs/runt_DetectRandom8files_condensates.sh
+ ```
+ 
+-## Google Colab: batch processing from a Drive folder link
+-
+-Added helper script:
+-
+-- `colab_drive_batch_runner.py`
+-
+-It performs:
+-
+-1. Download images from a Google Drive folder link (`gdown`)
+-2. Auto-select existing scripts by file extension
+-   - `.nd2` → ND2 scripts
+-   - `.tif/.tiff` → TIFF scripts
+-   - `.jp2/.j2k/.jpf/.jpx` → TIFF scripts (only if `imageio` can decode)
+-3. Copy `_figs` outputs to a Drive destination folder
++The shell scripts quote filenames and avoid parsing `ls` output.
+ 
+-### Minimal Colab usage
++## Google Colab batch processing
+ 
+ ```bash
+ pip install -r requirements.txt
+ python colab_drive_batch_runner.py \
+   --drive-folder-link "https://drive.google.com/drive/folders/<FOLDER_ID>" \
+   --repo-root "/content/Condensate-Detection" \
+-  --mount-drive
++  --mount-drive \
++  --clear-output \
++  --pix-micron 0.070556640625
+ ```
+ 
+-With watershed:
++Add `--watershed` to use watershed segmentation. The Colab runner writes per-image logs under `_figs/logs/` and copies `_figs` to the requested output directory.
++
++## Dependencies
+ 
+ ```bash
+-python colab_drive_batch_runner.py \
+-  --drive-folder-link "https://drive.google.com/drive/folders/<FOLDER_ID>" \
+-  --repo-root "/content/Condensate-Detection" \
+-  --mount-drive \
+-  --watershed
++pip install -r requirements.txt
+ ```
+ 
+-Main options:
+-
+-- `--download-dir`: local input download directory (default: `/content/condensate_input`)
+-- `--output-dir`: output destination (default: `/content/drive/MyDrive/condensate_outputs`)
++Or manually:
+ 
+-> Note: JPEG2000 support is decoder-dependent in your environment. If reading fails, convert to TIFF.
++```bash
++pip install numpy pandas scipy scikit-image matplotlib imageio nd2reader gdown
++```
+diff --git a/colab_drive_batch_runner.py b/colab_drive_batch_runner.py
+index 392a6b9ecb941dfcb33aa2dc4cb090748879a11c..db7f5ea45f61c6ab583e3db05a4ea21d2894e175 100644
+--- a/colab_drive_batch_runner.py
++++ b/colab_drive_batch_runner.py
+@@ -33,95 +33,107 @@ def maybe_mount_drive(enable_mount: bool) -> None:
+     except Exception as exc:
+         print(f"[WARN] Skipped Drive mount: {exc}")
+ 
+ 
+ def download_drive_folder(link: str, download_dir: Path) -> None:
+     try:
+         import gdown  # type: ignore
+     except ImportError as exc:
+         raise ImportError("gdown is required. Run `pip install gdown` in Colab.") from exc
+ 
+     folder_id = parse_drive_folder_id(link)
+     normalized = f"https://drive.google.com/drive/folders/{folder_id}"
+     download_dir.mkdir(parents=True, exist_ok=True)
+     gdown.download_folder(url=normalized, output=str(download_dir), quiet=False, use_cookies=False)
+ 
+ 
+ def select_script(extension: str, watershed: bool) -> str:
+     extension = extension.lower()
+     if extension == ".nd2":
+         return "edge_detectCondensates.py" if watershed else "edgeDetect_noSegmentation.py"
+     if extension in {".tif", ".tiff", ".jp2", ".j2k", ".jpf", ".jpx"}:
+         return "forTifs/tif_edge_detectCondensates.py" if watershed else "forTifs/tif_edgeDetect_noSegmentation.py"
+     return ""
+ 
+ 
+-def run_batch(repo_root: Path, input_root: Path, watershed: bool) -> tuple[list[Path], list[Path]]:
++def run_batch(repo_root: Path, input_root: Path, watershed: bool, extra_args: list[str]) -> tuple[list[Path], list[Path]]:
+     success, failed = [], []
+     for path in sorted(input_root.rglob("*")):
+         if not path.is_file():
+             continue
+         script = select_script(path.suffix, watershed)
+         if not script:
+             continue
+ 
+-        cmd = [sys.executable, script, str(path.resolve())]
++        cmd = [sys.executable, script, str(path.resolve()), *extra_args]
+         print("[RUN]", " ".join(cmd))
+-        result = subprocess.run(cmd, cwd=repo_root, text=True)
++        result = subprocess.run(cmd, cwd=repo_root, text=True, capture_output=True)
++        log_dir = repo_root / "_figs" / "logs"
++        log_dir.mkdir(parents=True, exist_ok=True)
++        log_path = log_dir / f"{path.stem}.log"
++        log_path.write_text(result.stdout + "\n" + result.stderr)
+         if result.returncode == 0:
+             success.append(path)
+         else:
+             failed.append(path)
+ 
+     return success, failed
+ 
+ 
+ def export_results(repo_root: Path, out_dir: Path) -> Path:
+     figs_dir = repo_root / "_figs"
+     out_dir.mkdir(parents=True, exist_ok=True)
+     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+     run_dir = out_dir / f"condensate_results_{timestamp}"
+     run_dir.mkdir(parents=True, exist_ok=True)
+ 
+     if figs_dir.exists():
+         for item in figs_dir.iterdir():
+             src = item
+             dst = run_dir / item.name
+             if item.is_dir():
+                 shutil.copytree(src, dst, dirs_exist_ok=True)
+             else:
+                 shutil.copy2(src, dst)
+     return run_dir
+ 
+ 
+ def main() -> None:
+     parser = argparse.ArgumentParser(description="Batch analysis from a Google Drive folder link")
+     parser.add_argument("--drive-folder-link", required=True, help="Google Drive folder link")
+     parser.add_argument("--repo-root", default=".", help="Repository root")
+     parser.add_argument("--download-dir", default="/content/condensate_input", help="Download directory")
+     parser.add_argument("--output-dir", default="/content/drive/MyDrive/condensate_outputs", help="Output directory")
+     parser.add_argument("--watershed", action="store_true", help="Use watershed scripts")
+     parser.add_argument("--mount-drive", action="store_true", help="Mount /content/drive")
++    parser.add_argument("--pix-micron", type=float, default=None, help="Pixel size in microns for TIFF/JPEG2000 inputs")
++    parser.add_argument("--clear-output", action="store_true", help="Clear repo _figs before processing")
+     args = parser.parse_args()
+ 
+     repo_root = Path(args.repo_root).resolve()
+     download_dir = Path(args.download_dir).resolve()
+     output_dir = Path(args.output_dir).resolve()
+ 
++    if args.clear_output:
++        shutil.rmtree(repo_root / "_figs", ignore_errors=True)
++
+     maybe_mount_drive(args.mount_drive)
+     download_drive_folder(args.drive_folder_link, download_dir)
+ 
+-    success, failed = run_batch(repo_root, download_dir, args.watershed)
++    extra_args = []
++    if args.pix_micron is not None:
++        extra_args.extend(["--pix-micron", str(args.pix_micron)])
++    success, failed = run_batch(repo_root, download_dir, args.watershed, extra_args)
+     run_dir = export_results(repo_root, output_dir)
+ 
+     print("\n=== Summary ===")
+     print(f"Success: {len(success)} files")
+     print(f"Failed : {len(failed)} files")
+     print(f"Results: {run_dir}")
+     if failed:
+         print("Failed files:")
+         for f in failed:
+             print(" -", f)
+ 
+ 
+ if __name__ == "__main__":
+     main()
+diff --git a/condensate_detection.py b/condensate_detection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e28b4cc76ea40cb487a307d7cd75276ce6564b98
+--- /dev/null
++++ b/condensate_detection.py
+@@ -0,0 +1,284 @@
++#!/usr/bin/env python3
++"""Shared condensate-detection pipeline for ND2 and TIFF-like microscopy images."""
++
++from __future__ import annotations
++
++import argparse
++import shutil
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Sequence
++
++import imageio.v3 as iio
++import matplotlib.pyplot as plt
++import numpy as np
++import pandas as pd
++from scipy import ndimage as ndi
++from skimage import color, exposure, filters, measure, morphology, segmentation
++from skimage.feature import peak_local_max
++from skimage.util import img_as_float, img_as_ubyte
++
++VALID_THRESHOLDS = {"otsu", "yen", "tri"}
++TIFF_EXTENSIONS = {".tif", ".tiff", ".jp2", ".j2k", ".jpf", ".jpx"}
++
++
++@dataclass(frozen=True)
++class DetectionConfig:
++    input_path: Path
++    output_dir: Path = Path("_figs")
++    use_watershed: bool = False
++    sigma: float = 2.5
++    threshold_method: str = "otsu"
++    dilation_radius: int = 5
++    watershed_footprint: int = 30
++    peak_merge_radius: int = 20
++    pix_micron: float | None = None
++    channel: int | None = None
++    z_index: int | None = None
++    frame_index: int = 0
++    clear_output: bool = False
++
++
++@dataclass(frozen=True)
++class ImageInput:
++    name: str
++    image: np.ndarray
++    pix_micron: float | None
++    source_kind: str
++
++
++def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
++    parser = argparse.ArgumentParser(description="Detect condensates in ND2 or TIFF-like microscopy images.")
++    parser.add_argument("input", help="Input image (.nd2, .tif, .tiff, .jp2, .j2k, .jpf, .jpx)")
++    parser.add_argument("--watershed", action="store_true", help="Split nearby objects with marker watershed")
++    parser.add_argument("--output-dir", default="_figs", help="Directory for CSV and diagnostic image outputs")
++    parser.add_argument("--clear-output", action="store_true", help="Remove the output directory before this run")
++    parser.add_argument("--sigma", type=float, default=2.5, help="Gaussian smoothing sigma")
++    parser.add_argument("--threshold", choices=sorted(VALID_THRESHOLDS), default="otsu", help="Edge threshold method")
++    parser.add_argument("--dilation-radius", type=int, default=5, help="Binary dilation disk radius")
++    parser.add_argument("--watershed-footprint", type=int, default=30, help="Square footprint size for peak detection")
++    parser.add_argument("--peak-merge-radius", type=int, default=20, help="Disk radius for merging nearby watershed peaks")
++    parser.add_argument("--pix-micron", type=float, default=None, help="Pixel size in microns; overrides metadata/defaults")
++    parser.add_argument("--channel", type=int, default=None, help="Channel index for multichannel images")
++    parser.add_argument("--z-index", type=int, default=None, help="Z/slice index for stacks")
++    parser.add_argument("--frame-index", type=int, default=0, help="Frame index for ND2/time-series data")
++    return parser.parse_args(argv)
++
++
++def config_from_args(args: argparse.Namespace) -> DetectionConfig:
++    return DetectionConfig(
++        input_path=Path(args.input),
++        output_dir=Path(args.output_dir),
++        use_watershed=args.watershed,
++        sigma=args.sigma,
++        threshold_method=args.threshold,
++        dilation_radius=args.dilation_radius,
++        watershed_footprint=args.watershed_footprint,
++        peak_merge_radius=args.peak_merge_radius,
++        pix_micron=args.pix_micron,
++        channel=args.channel,
++        z_index=args.z_index,
++        frame_index=args.frame_index,
++        clear_output=args.clear_output,
++    )
++
++
++def load_input(path: Path, pix_micron_override: float | None, channel: int | None, z_index: int | None, frame_index: int) -> ImageInput:
++    suffix = path.suffix.lower()
++    if suffix == ".nd2":
++        return load_nd2(path, pix_micron_override, channel, z_index, frame_index)
++    if suffix in TIFF_EXTENSIONS:
++        return load_tiff_like(path, pix_micron_override, channel, z_index)
++    raise ValueError(f"Unsupported input extension '{suffix}'.")
++
++
++def load_nd2(path: Path, pix_micron_override: float | None, channel: int | None, z_index: int | None, frame_index: int) -> ImageInput:
++    from nd2reader import ND2Reader
++
++    with ND2Reader(str(path)) as reader:
++        metadata_pix = reader.metadata.get("pixel_microns")
++        pix_micron = pix_micron_override if pix_micron_override is not None else metadata_pix
++        image = np.asarray(reader[frame_index])
++    image = select_2d_plane(image, channel=channel, z_index=z_index)
++    return ImageInput(path.stem, image, pix_micron, "nd2")
++
++
++def load_tiff_like(path: Path, pix_micron_override: float | None, channel: int | None, z_index: int | None) -> ImageInput:
++    image = np.asarray(iio.imread(path))
++    image = select_2d_plane(image, channel=channel, z_index=z_index)
++    return ImageInput(path.stem, image, pix_micron_override, "tiff")
++
++
++def select_2d_plane(image: np.ndarray, channel: int | None = None, z_index: int | None = None) -> np.ndarray:
++    arr = np.squeeze(np.asarray(image))
++    if arr.ndim == 2:
++        return arr
++    if arr.ndim == 3 and arr.shape[-1] in (3, 4) and channel is None and z_index is None:
++        return color.rgb2gray(arr[..., :3])
++    if arr.ndim == 3 and arr.shape[-1] in (3, 4) and channel is not None:
++        return arr[..., channel]
++    if arr.ndim == 3:
++        idx = 0 if z_index is None else z_index
++        plane = arr[idx]
++        if plane.ndim == 3 and plane.shape[-1] in (3, 4):
++            return color.rgb2gray(plane[..., :3]) if channel is None else plane[..., channel]
++        return np.squeeze(plane)
++    if arr.ndim == 4:
++        z = 0 if z_index is None else z_index
++        ch = 0 if channel is None else channel
++        # Common cases: Z/Y/X/C or Z/C/Y/X. Prefer channel-last when present.
++        if arr.shape[-1] in (3, 4):
++            return arr[z, ..., ch]
++        return arr[z, ch, ...]
++    raise ValueError(f"Expected a 2D image or selectable stack, got shape {arr.shape}.")
++
++
++def normalize_for_processing(image: np.ndarray) -> np.ndarray:
++    arr = img_as_float(image)
++    if not np.isfinite(arr).all():
++        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
++    return arr
++
++
++def edge_threshold_mask(image: np.ndarray, sigma: float, threshold_method: str, dilation_radius: int) -> np.ndarray:
++    if threshold_method not in VALID_THRESHOLDS:
++        raise ValueError(f"Unknown threshold '{threshold_method}'. Choose one of {sorted(VALID_THRESHOLDS)}.")
++    smoothed = filters.gaussian(normalize_for_processing(image), sigma=sigma, preserve_range=True)
++    edges = filters.sobel(smoothed)
++    if threshold_method == "otsu":
++        threshold_value = filters.threshold_otsu(edges)
++    elif threshold_method == "yen":
++        threshold_value = filters.threshold_yen(edges)
++    else:
++        threshold_value = filters.threshold_triangle(edges)
++
++    mask = edges > threshold_value
++    thin = morphology.skeletonize(mask)
++    filled = ndi.binary_fill_holes(thin)
++    opened = morphology.opening(filled)
++    return morphology.dilation(opened, footprint=morphology.disk(dilation_radius))
++
++
++def label_mask(mask: np.ndarray) -> np.ndarray:
++    return measure.label(mask)
++
++
++def watershed_labels(image: np.ndarray, mask: np.ndarray, sigma: float, footprint_size: int, peak_merge_radius: int) -> np.ndarray:
++    if not np.any(mask):
++        return np.zeros_like(mask, dtype=np.int32)
++    processed = normalize_for_processing(image)
++    masked = processed * mask
++    smoothed = filters.gaussian(masked, sigma=sigma, preserve_range=True)
++    # Use negative intensity as the watershed elevation map so bright condensate centers become basins.
++    elevation = -smoothed
++    footprint = np.ones((footprint_size, footprint_size), dtype=bool)
++    peaks = peak_local_max(smoothed, footprint=footprint, labels=mask)
++    if peaks.size == 0:
++        return np.zeros_like(mask, dtype=np.int32)
++    peak_mask = np.zeros_like(mask, dtype=bool)
++    peak_mask[tuple(peaks.T)] = True
++    merged_peaks = morphology.dilation(peak_mask, footprint=morphology.disk(peak_merge_radius))
++    markers = measure.label(merged_peaks)
++    return segmentation.watershed(elevation, markers, watershed_line=True, mask=mask)
++
++
++def measurement_table(labels: np.ndarray, image: np.ndarray, pix_micron: float | None) -> pd.DataFrame:
++    props = measure.regionprops(labels, intensity_image=image)
++    rows = []
++    for region in props:
++        mean_intensity = region.intensity_mean if hasattr(region, "intensity_mean") else region.mean_intensity
++        equivalent_diameter = (
++            region.equivalent_diameter_area
++            if hasattr(region, "equivalent_diameter_area")
++            else region.equivalent_diameter
++        )
++        row = {
++            "Label": region.label,
++            "Areas (pix^2)": region.area,
++            "Mean Intensity": mean_intensity,
++            "Equivalent Diameter (pix)": equivalent_diameter,
++            "Eccentricity": region.eccentricity,
++            "Centroid row (pix)": region.centroid[0],
++            "Centroid col (pix)": region.centroid[1],
++            "BBox coords (pix)": region.bbox,
++        }
++        if pix_micron is not None:
++            row["Area (micron^2)"] = region.area * pix_micron**2
++            row["Equivalent Diameter (micron)"] = equivalent_diameter * pix_micron
++        rows.append(row)
++    return pd.DataFrame(rows)
++
++
++def draw_overlay(image: np.ndarray, labels: np.ndarray) -> np.ndarray:
++    display = normalize_for_processing(image)
++    vmin, vmax = np.percentile(display, q=(0.05, 99.95))
++    if vmin == vmax:
++        vmin, vmax = float(np.min(display)), float(np.max(display) or 1.0)
++    equalized = exposure.rescale_intensity(display, in_range=(vmin, vmax), out_range=(0.0, 1.0))
++    equalized = exposure.equalize_adapthist(equalized)
++    rgb = color.gray2rgb(img_as_ubyte(equalized))
++    boundaries = segmentation.find_boundaries(labels, mode="outer")
++    rgb[boundaries] = (220, 20, 20)
++    return rgb
++
++
++def save_labeled_overlay(image: np.ndarray, labels: np.ndarray, df: pd.DataFrame, output_path: Path) -> None:
++    overlay = draw_overlay(image, labels)
++    fig, ax = plt.subplots(ncols=1, nrows=1, figsize=(10, 10))
++    ax.imshow(overlay)
++    if not df.empty:
++        for _, row in df.iterrows():
++            ax.text(row["Centroid col (pix)"], row["Centroid row (pix)"], str(int(row["Label"])), fontsize=15, color="palegoldenrod")
++    ax.set_title("Detected condensates (red) on image")
++    ax.axis("off")
++    fig.tight_layout()
++    fig.savefig(output_path, dpi=200)
++    plt.close(fig)
++
++
++def run_detection(config: DetectionConfig) -> pd.DataFrame:
++    if config.clear_output and config.output_dir.exists():
++        shutil.rmtree(config.output_dir)
++    config.output_dir.mkdir(parents=True, exist_ok=True)
++    image_input = load_input(config.input_path, config.pix_micron, config.channel, config.z_index, config.frame_index)
++    if image_input.pix_micron is None:
++        print("[WARN] Pixel size is unknown; micron-based measurements will be omitted. Use --pix-micron to add them.")
++    print(f"Opening file: {config.input_path}")
++    mask = edge_threshold_mask(image_input.image, config.sigma, config.threshold_method, config.dilation_radius)
++    labels = watershed_labels(image_input.image, mask, config.sigma, config.watershed_footprint, config.peak_merge_radius) if config.use_watershed else label_mask(mask)
++    df = measurement_table(labels, image_input.image, image_input.pix_micron)
++    if df.empty:
++        print("[WARN] No condensates were detected.")
++    stem = image_input.name
++    df.to_csv(config.output_dir / f"{stem}_data.csv", index=False)
++    save_labeled_overlay(image_input.image, labels, df, config.output_dir / f"{stem}_compimg.png")
++    save_run_values(config, image_input, config.output_dir / f"{stem}_runvalues.csv")
++    return df
++
++
++def save_run_values(config: DetectionConfig, image_input: ImageInput, output_path: Path) -> None:
++    values = {
++        "filename": [str(config.input_path)],
++        "source kind": [image_input.source_kind],
++        "pix to micron": [image_input.pix_micron],
++        "watershed": [config.use_watershed],
++        "dilation radius": [config.dilation_radius],
++        "sigma": [config.sigma],
++        "threshold type": [config.threshold_method],
++        "watershed footprint": [config.watershed_footprint if config.use_watershed else None],
++        "peak merge radius": [config.peak_merge_radius if config.use_watershed else None],
++        "channel": [config.channel],
++        "z index": [config.z_index],
++        "frame index": [config.frame_index],
++    }
++    pd.DataFrame(values).to_csv(output_path, index=False)
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    args = parse_args(argv)
++    run_detection(config_from_args(args))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/edgeDetect_noSegmentation.py b/edgeDetect_noSegmentation.py
+index 1db67230a3d5a4b2d4d6f98e236bb888c4bfa70b..14789033bbbfeffa7b5b09b15ed546a2f7666bf6 100644
+--- a/edgeDetect_noSegmentation.py
++++ b/edgeDetect_noSegmentation.py
+@@ -1,172 +1,10 @@
+-__author__ = "Melissa A. Klocke"
+-__email__ = "klocke@ucr.edu"
+-__version__ = "1.0"
+-
++#!/usr/bin/env python3
++"""Backward-compatible ND2 entry point: condensate detection without watershed."""
+ 
+ import sys
+-import os
+-import imageio as io
+-from nd2reader import ND2Reader
+-import matplotlib.pyplot as plt
+-
+-import numpy as np
+-import pandas as pd
+-from scipy import ndimage as ndi
+-from skimage import (color, filters, measure, morphology, exposure)
+-from skimage.util import img_as_ubyte, img_as_uint
+-
+-
+-'''This script measures the area, approximate diameter, eccentricity, and number of fluorescently labeled blobs in a
+-Nikon nd2 epifluorescence micrograph. The approach is to separate the objects from the backgroun by an edge-based
+-threshold. This limits the measurements of objects outside the plane of focus, as those objects cannot be accurately measured.
+-This version doesn not separate nearby or touching objects. Please also see "edge_detectCondensates.py" for a version of this 
+-script with watershed segmentation, which is most appropriate for objects which are all a similar size. All user-input parameters 
+-are located in the main function and saved to csv for reproducibility and reference. There are additional lines of code throughout 
+-the functions to create more diagnostic images which can be included or commented out as desired. Further description of each 
+-function can be found below.
+-
+-Call the script with "python edgeDetect_noSegmentation.py $nd2_filename" where $nd2_filename is your file. 
+-Call the script on 8 random images in a folder with "bash runDetectRandom8files_condensates.sh". 
+-Must have both scripts in the same directory as the .nd2 files.'''
+-
+-def main():
+-	if len(sys.argv)==1:
+-		print("Need to specify file to process as a parameter.")
+-		print("   Exiting")
+-		exit()
+-
+-	fn = sys.argv[1] 
+-
+-	dil_s = 5 ## used for binary dilation of cleaned, thresholded image. Choose to make threshold results closest to majority of objects in samples
+-	sigma_val = 2.5 ## recommend 0.5-4
+-	thresh = 'otsu' ## or 'yen' or 'tri' or 'otsu', must be string matching those three choices exactly
+-	
+-	os.system("mkdir _figs")
+-	print("\nOpening file: ", fn)
+-
+-	fname, img, pix_micron = nd2_read(fn)
+-
+-	dilate_selem = morphology.disk(dil_s) 
+-	thresh_img = threshold(img, sigma_val, thresh, dilate_selem, fname)
+-	labeledImg = measure.label(thresh_img)
+-	
+-	prop_df = getCondensateMeasurements(labeledImg, img, pix_micron)
+-	label_img(img, labeledImg, prop_df, fname)
+-	prop_df.to_csv('_figs/%s_data.csv' % fname)
+-
+-	dilate_s = 'morphology.disk(%s)' % dil_s
+-	saveRunValues(fn, fname, pix_micron, dilate_s, sigma_val, thresh)
+-
+-	
+-def nd2_read(fn):
+-	'''Reads in the .nd2 file associated with the filename called with the script. 
+-	Returns the filename without the extension, the conversion from pixels to microns, and the image as a numpy array.'''
+-	basdir, basename = os.path.split(fn)
+-	fname, fext = os.path.splitext(basename)
+-
+-	img = ND2Reader(fn)
+-	pix_micron = img.metadata['pixel_microns']
+-	img = np.array(img[0])
+-	return fname, img, pix_micron
+-
+-
+-def threshold(img, sigma, thresh, dilate_selem, fn):
+-	'''Applies an edge-based threshold to the image. The ideal threshold for the sample should be
+-	decided by visual confirmation with the raw image. Once the image is thresholded, it is passed through
+-	some binary operations to clean it and increase the size of the objects (as the edge-based threshold
+-	otherwise tends to underestimate the size of objects).'''
+-	gauss_filtered_img = filters.gaussian(img, sigma=sigma)
+-
+-	edges = filters.sobel(gauss_filtered_img)
+-	if thresh == 'otsu':
+-		thresh_val = filters.threshold_otsu(edges)
+-	elif thresh == 'yen':
+-		thresh_val = filters.threshold_yen(edges)
+-	elif thresh == 'tri':
+-		thresh_val = filters.threshold_triangle(edges)
+-
+-	maskImg = edges > thresh_val
+-
+-	thin = morphology.skeletonize(maskImg)
+-	filled = ndi.binary_fill_holes(thin)
+-	cleaned = morphology.binary_opening(filled)
+-	cleaned = morphology.binary_dilation(cleaned, selem=dilate_selem)
+-
+-	## The following are optional diagnostic images
+-	# io.imwrite('_figs/%s_Edgethresh.tif' % fn, img_as_uint(maskImg), format = 'tif')
+-	# io.imwrite('_figs/%s_thinEdgethresh.tif' % fn, img_as_uint(thin), format = 'tif')
+-	# io.imwrite('_figs/%s_fillEdgethresh.png' % fn, img_as_uint(filled), format = 'png')
+-	# io.imwrite('_figs/%s_thresh.png' % fn, img_as_uint(cleaned), format = 'png')  
+-	return cleaned
+-
+-
+-def getCondensateMeasurements(labeledImg, img, pix_micron):
+-	'''Gets the below meeasurements for each labeled object in the image. Stores the information
+-	in a dataframe.'''
+-	props = measure.regionprops(labeledImg,img)
+-
+-	areas = [r.area for r in props]
+-	meanIntensities = [r.mean_intensity for r in props]
+-	eqDiam = [r.equivalent_diameter for r in props]
+-	eccentricity = [r.eccentricity for r in props]
+-	label = [r.label for r in props]
+-	bbox = [r.bbox for r in props]
+-
+-	eqDiam = [i * pix_micron for i in eqDiam]
+-
+-	props_dict = {'Label':label, 'Areas (pix^2)': areas, 'Mean Intensity':meanIntensities, 
+-	'Equivalent Diameter (micron)':eqDiam, 'Eccentricity': eccentricity, 'BBox coords (pix)':bbox}
+-	df = pd.DataFrame(props_dict)
+-	return df
+-
+-
+-def draw_blobs(img, labeledImg):
+-	'''Draws the outline of detected objects in red.'''
+-	vmin, vmax = np.percentile(img, q=(0.05, 99.95))
+-	img_equalized = exposure.rescale_intensity(img, in_range=(vmin, vmax), out_range=np.float32)
+-	img_equalized = exposure.equalize_adapthist(img_equalized)
+-	img = color.gray2rgb(img_as_ubyte(img_equalized))
+-	edges = filters.sobel(labeledImg) > 0.
+-	img[edges] = (220, 20, 20)
+-	return img
+-
+-
+-def label_img(img, labeledImg, df, fn):
+-	'''Creates a diagnostic image in which detected objects are labeled with a numerical ID on the original iamge. 
+-	The ID corresponds to the ID on the on output csv file with the measurements of each object. The original image 
+-	has histogram equalization applied to improve visibility.'''
+-	x_coord = [num[-1] for num in df['BBox coords (pix)']]
+-	y_coord = [num[0] for num in df['BBox coords (pix)']]
+-	label = df['Label'].tolist()
+-
+-	img_blobs = draw_blobs(img, labeledImg)
+-
+-	fig, ax = plt.subplots(ncols=1, nrows=1, figsize=(10, 10))
+-	ax.imshow(img_blobs)
+-	for i in range(len(x_coord)):
+-		ax.text(x_coord[i],y_coord[i],str(label[i]),fontsize=15, color='palegoldenrod')
+-
+-	ax.set_title('Detected condensates (red) on droplet image')
+-	fig.tight_layout()
+-	fig.savefig('_figs/%s_compimg.%s' % (fn.replace("/","__"), 'png'), dpi=700)
+-	plt.close()
+-
+-
+-def saveRunValues(fn, fname, pix_m, dilate_selem, sigma, thresh):
+-	'''Saves the user-input parameters to a csv file for reproducibility and diagnostic purposes.'''
+-	dict_vals = {'filename': [fn], 'pix to micron': [pix_m], 'dilation selem': [dilate_selem], 'thresh sigma': [sigma], 
+-		'threshold type': [thresh]} 
+-	temp_df = pd.DataFrame(dict_vals)
+-	temp_df.to_csv('_figs/%s_runvalues.csv' % fname)
+-
+-
+-
+-
+-
+-
+-
+ 
++from condensate_detection import main
+ 
+ 
+-if __name__ == '__main__':
+-	main()
+\ No newline at end of file
++if __name__ == "__main__":
++    raise SystemExit(main(sys.argv[1:]))
+diff --git a/edge_detectCondensates.py b/edge_detectCondensates.py
+index 9d3b9635b1eaa93c2f67bb29adf4bcc895e14198..552009d3c621f18edb815386b706c269a4165df5 100644
+--- a/edge_detectCondensates.py
++++ b/edge_detectCondensates.py
+@@ -1,211 +1,10 @@
+-__author__ = "Melissa A. Klocke"
+-__email__ = "klocke@ucr.edu"
+-__version__ = "1.0"
+-
++#!/usr/bin/env python3
++"""Backward-compatible ND2 entry point: condensate detection with watershed."""
+ 
+ import sys
+-import os
+-import imageio as io
+-from nd2reader import ND2Reader
+-import matplotlib.pyplot as plt
+-
+-import numpy as np
+-import pandas as pd
+-from scipy import ndimage as ndi
+-from skimage import (color, filters, measure, morphology, segmentation, segmentation, exposure)
+-from skimage.util import img_as_ubyte, img_as_uint, invert
+-from skimage.feature import peak_local_max
+-
+-
+-'''This script measures the area, approximate diameter, eccentricity, and number of fluorescently labeled blobs in a
+-Nikon nd2 epifluorescence micrograph. The approach is to separate the objects from the backgroun by an edge-based
+-threshold. This limits the measurements of objects outside the plane of focus, as those objects cannot be accurately measured.
+-This version separates nearby or touching objects using a watershed algorithm, which is more reliable if the objects are all 
+-of a similar size. Please also see "edgeDetect_noSegmentation.py" for a version of this script without watershed segmentation.
+-All user-input parameters are located in the main function and saved to csv for reproducibility and reference. There are 
+-additional lines of code throughout the functions to create more diagnostic images which can be included or commented out as 
+-desired. Further description of each function can be found below.
+-
+-Call the script with "python edge_detectCondensates.py $nd2_filename" where $nd2_filename is your file. 
+-Call the script on 8 random images in a folder with "bash runDetectRandom8files_condensates.sh". 
+-Must have both scripts in the same directory as the .nd2 files.'''
+-
+-
+-def main():
+-	if len(sys.argv)==1:
+-		print("Need to specify file to process as a parameter.")
+-		print("   Exiting")
+-		exit()
+-
+-	fn = sys.argv[1] 
+-
+-	dil_s = 5 ## used for binary dilation of cleaned, thresholded image. Choose to make threshold results closest to majority of objects in samples
+-	sigma_val = 2.5 ## recommend 0.5-4
+-	thresh = 'otsu' ## or 'yen' or 'tri' or 'otsu', must be string matching those three choices exactly
+-	footprint=np.ones((30, 30))	# used in watershed segmentation, adjusted based on the size of your objects of interest in pixels
+-	min_s = 20	## used in watershed segmentation, will help merge local minima 
+-
+-	os.system("mkdir _figs")
+-	print("\nOpening file: ", fn)
+-
+-	fname, img, pix_micron = nd2_read(fn) 
+-
+-	dilate_selem = morphology.disk(dil_s)
+-	thresh_img = threshold(img, sigma_val, thresh, dilate_selem, fname)
+-
+-	minDilation_selem = morphology.disk(min_s)
+-	labeledImg, prop_df = watershed(img, thresh_img, sigma_val, footprint, minDilation_selem, pix_micron, fname)
+-
+-	label_img(img, labeledImg, prop_df, fname)
+-	prop_df.to_csv('_figs/%s_data.csv' % fname)
+-
+-	dilate_s = 'morphology.disk(%s)' % dil_s
+-	minDilation_s = 'morphology.disk(%s)' % min_s
+-	saveRunValues(fn, fname, pix_micron, dilate_s, sigma_val, thresh, footprint.shape, minDilation_s)
+-
+-	
+-def nd2_read(fn):
+-	'''Reads in the .nd2 file associated with the filename called with the script. 
+-	Returns the filename without the extension, the conversion from pixels to microns, and the image as a numpy array.'''
+-	basdir, basename = os.path.split(fn)
+-	fname, fext = os.path.splitext(basename)
+-
+-	img = ND2Reader(fn)
+-	pix_micron = img.metadata['pixel_microns']
+-	img = np.array(img[0])
+-	return fname, img, pix_micron
+-
+-
+-def threshold(img, sigma, thresh, dilate_selem, fn):
+-	'''Applies an edge-based threshold to the image. The ideal threshold for the sample should be
+-	decided by visual confirmation with the raw image. Once the image is thresholded, it is passed through
+-	some binary operations to clean it and increase the size of the objects (as the edge-based threshold
+-	otherwise tends to underestimate the size of objects).'''
+-	gauss_filtered_img = filters.gaussian(img, sigma=sigma)
+-
+-	edges = filters.sobel(gauss_filtered_img)
+-	if thresh == 'otsu':
+-		thresh_val = filters.threshold_otsu(edges)
+-	elif thresh == 'yen':
+-		thresh_val = filters.threshold_yen(edges)
+-	elif thresh == 'tri':
+-		thresh_val = filters.threshold_triangle(edges)
+-
+-	maskImg = edges > thresh_val
+-
+-	thin = morphology.skeletonize(maskImg)
+-	filled = ndi.binary_fill_holes(thin)
+-	cleaned = morphology.binary_opening(filled)
+-	cleaned = morphology.binary_dilation(cleaned, selem=dilate_selem)
+-
+-	## The following are optional diagnostic images
+-	# io.imwrite('_figs/%s_Edgethresh.tif' % fn, img_as_uint(maskImg), format = 'tif')
+-	# io.imwrite('_figs/%s_thinEdgethresh.tif' % fn, img_as_uint(thin), format = 'tif')
+-	# io.imwrite('_figs/%s_fillEdgethresh.png' % fn, img_as_uint(filled), format = 'png')
+-	# io.imwrite('_figs/%s_thresh.png' % fn, img_as_uint(cleaned), format = 'png')  
+-	return cleaned
+-
+-
+-def getCondensateMeasurements(labels_localmax_markers, img, pix_micron):
+-	'''Gets the below meeasurements for each labeled object in the image. Stores the information
+-	in a dataframe.'''
+-	props = measure.regionprops(labels_localmax_markers,img)
+-
+-	areas = [r.area for r in props]
+-	meanIntensities = [r.mean_intensity for r in props]
+-	eqDiam = [r.equivalent_diameter for r in props]
+-	centroid = [r.centroid for r in props]
+-	eccentricity = [r.eccentricity for r in props]
+-	label = [r.label for r in props]
+-	bbox = [r.bbox for r in props]
+-
+-	eqDiam = [i * pix_micron for i in eqDiam]
+-
+-	props_dict = {'Label':label, 'Areas (pix^2)': areas, 'Mean Intensity':meanIntensities, 
+-	'Equivalent Diameter (micron)':eqDiam, 'Eccentricity': eccentricity, 'BBox coords (pix)':bbox}
+-	df = pd.DataFrame(props_dict)
+-	return df
+-
+-
+-def watershed(img, thresh, sigma, fp, selem, pix_micron, fn):
+-	'''Segments objects in the image which are near or touching. This function has been adapted from a method
+-	in Alon Oyler-Yaniv's DIP workshop notebooks: https://github.com/alonyan/DIP
+-	Both the "fp" and "selem" can be adjusted to improve segmentation based on the size of the objects in the 
+-	image. Most effective for objects which are relatively uniform in size. If objects vary widely in size, 
+-	consider using the "edgeDetect_noSegmentation.py" script which does not apply segmentation to avoid over- or
+-	under-segmentation.'''
+-	masked_image = img * thresh
+-	smoothed_masked_image = filters.gaussian(masked_image, sigma=sigma)
+-	inverted_smoothed_masked_image = invert(smoothed_masked_image)
+-
+-	image_to_watershed = inverted_smoothed_masked_image
+-
+-	imagePeaks = peak_local_max(-image_to_watershed, footprint=fp)
+-	MaskedImagePeaks = np.zeros_like(img, dtype=bool)
+-	MaskedImagePeaks[tuple(imagePeaks.T)] = True
+-
+-	peakMask = morphology.dilation(MaskedImagePeaks, selem)
+-	markers = measure.label(peakMask)
+-
+-	labels_localmax_markers = segmentation.watershed(image_to_watershed, markers, watershed_line=1, mask=thresh)
+-	df = getCondensateMeasurements(labels_localmax_markers, img, pix_micron)
+-
+-	## The following are optional diagnostic images
+-	# io.imwrite('_figs/%s_thresh.png' % fn, final_img, format = 'png') 
+-	# plt.imsave('_figs/%s_watershed_edges.png' % fn, filters.sobel(labels_localmax_markers), cmap='nipy_spectral')
+-	# plt.imsave('_figs/%s_watershed.png' % fn, labels_localmax_markers, cmap='nipy_spectral')
+-	# io.imwrite('_figs/%s_watershed.png' % fn, labels_localmax_markers, format = 'png')
+-	# io.imwrite('_figs/%s_watershed_edges.png' % fn, filters.sobel(labels_localmax_markers), format = 'png')
+-	return labels_localmax_markers, df
+-
+-
+-def draw_blobs(img, labeledImg):
+-	'''Draws the outline of detected objects in red.'''
+-	vmin, vmax = np.percentile(img, q=(0.05, 99.95))
+-	img_equalized = exposure.rescale_intensity(img, in_range=(vmin, vmax), out_range=np.float32)
+-	img_equalized = exposure.equalize_adapthist(img_equalized)
+-	img = color.gray2rgb(img_as_ubyte(img_equalized))
+-	edges = filters.sobel(labeledImg) > 0.
+-	img[edges] = (220, 20, 20)
+-	return img
+-
+-
+-def label_img(img, labeledImg, df, fn):
+-	'''Creates a diagnostic image in which detected objects are labeled with a numerical ID on the original iamge. 
+-	The ID corresponds to the ID on the on output csv file with the measurements of each object. The original image 
+-	has histogram equalization applied to improve visibility.'''
+-	x_coord = [num[-1] for num in df['BBox coords (pix)']]
+-	y_coord = [num[0] for num in df['BBox coords (pix)']]
+-	label = df['Label'].tolist()
+-
+-	img_blobs = draw_blobs(img, labeledImg)
+-
+-	fig, ax = plt.subplots(ncols=1, nrows=1, figsize=(10, 10))
+-	ax.imshow(img_blobs)
+-	for i in range(len(x_coord)):
+-		ax.text(x_coord[i],y_coord[i],str(label[i]),fontsize=15, color='palegoldenrod')
+-
+-	ax.set_title('Detected condensates (red) on droplet image')
+-	fig.tight_layout()
+-	fig.savefig('_figs/%s_compimg.%s' % (fn.replace("/","__"), 'png'), dpi=700)
+-	plt.close()
+-
+-
+-def saveRunValues(fn, fname, pix_m, dilate_selem, sigma, thresh, fp, minDilation_selem):
+-	'''Saves the user-input parameters to a csv file for reproducibility and diagnostic purposes.'''
+-	dict_vals = {'filename': [fn], 'pix to micron': [pix_m], 'dilation selem': [dilate_selem], 'thresh, watershed sigma value': [sigma], 
+-		'threshold type': [thresh], 'watershed footprint': [fp], 'merging minimum dilation selem': [minDilation_selem]} 
+-	temp_df = pd.DataFrame(dict_vals)
+-	temp_df.to_csv('_figs/%s_runvalues.csv' % fname)
+-
+-
+-
+-
+-
+-
+-
+ 
++from condensate_detection import main
+ 
+ 
+-if __name__ == '__main__':
+-    main()
+\ No newline at end of file
++if __name__ == "__main__":
++    raise SystemExit(main(["--watershed", *sys.argv[1:]]))
+diff --git a/forTifs/runt_DetectRandom8files_condensates.sh b/forTifs/runt_DetectRandom8files_condensates.sh
+old mode 100644
+new mode 100755
+index 81ebe100fe273e5cff5cb8e7a6a0ebab0f828196..ed91afffe2cf92ce8e58b225deb4b5af6cf59e85
+--- a/forTifs/runt_DetectRandom8files_condensates.sh
++++ b/forTifs/runt_DetectRandom8files_condensates.sh
+@@ -1,5 +1,9 @@
+-# To detect condensates in 8 random images within the directory
++#!/usr/bin/env bash
++set -euo pipefail
+ 
+-ls *.nd2 | sort -R | tail -n8 | while read file ; do python tif_edge_detectCondensates.py $file ; done
+-
+-# ls *.nd2 | sort -R | tail -n8 | while read file ; do python tif_edgeDetect_noSegmentation.py $file ; done
+\ No newline at end of file
++# Detect condensates in up to 8 random TIFF images in the current directory.
++# Add --watershed after the script name below if watershed splitting is desired.
++find . -maxdepth 1 -type f \( -iname '*.tif' -o -iname '*.tiff' \) -print0 |
++  shuf -z |
++  head -z -n 8 |
++  xargs -0 -r -I{} python tif_edgeDetect_noSegmentation.py "{}"
+diff --git a/forTifs/tif_edgeDetect_noSegmentation.py b/forTifs/tif_edgeDetect_noSegmentation.py
+index 0176a0b644715d94d1f37d69d149ac7d553b6c27..851f3f12ee9973a672d3d8c1c44a3e63f3bb7658 100644
+--- a/forTifs/tif_edgeDetect_noSegmentation.py
++++ b/forTifs/tif_edgeDetect_noSegmentation.py
+@@ -1,170 +1,13 @@
+-__author__ = "Melissa A. Klocke"
+-__email__ = "klocke@ucr.edu"
+-__version__ = "1.0"
+-
++#!/usr/bin/env python3
++"""Backward-compatible TIFF entry point: condensate detection without watershed."""
+ 
+ import sys
+-import os
+-import imageio as io
+-from nd2reader import ND2Reader
+-import matplotlib.pyplot as plt
+-
+-import numpy as np
+-import pandas as pd
+-from scipy import ndimage as ndi
+-from skimage import (color, filters, measure, morphology, exposure)
+-from skimage.util import img_as_ubyte, img_as_uint
+-
+-
+-'''This script measures the area, approximate diameter, eccentricity, and number of fluorescently labeled blobs in a
+-Nikon nd2 epifluorescence micrograph. The approach is to separate the objects from the backgroun by an edge-based
+-threshold. This limits the measurements of objects outside the plane of focus, as those objects cannot be accurately measured.
+-This version doesn not separate nearby or touching objects. Please also see "edge_detectCondensates.py" for a version of this 
+-script with watershed segmentation, which is most appropriate for objects which are all a similar size. All user-input parameters 
+-are located in the main function and saved to csv for reproducibility and reference. There are additional lines of code throughout 
+-the functions to create more diagnostic images which can be included or commented out as desired. Further description of each 
+-function can be found below.
+-
+-Call the script with "python edgeDetect_noSegmentation.py $tif_filename" where $tif_filename is your file. 
+-Call the script on 8 random images in a folder with "bash runDetectRandom8files.sh". 
+-Must have both scripts in the same directory as the .tif files.'''
+-
+-def main():
+-	if len(sys.argv)==1:
+-		print("Need to specify file to process as a parameter.")
+-		print("   Exiting")
+-		exit()
+-
+-	fn = sys.argv[1] 
+-
+-	dil_s = 5 ## used for binary dilation of cleaned, thresholded image. Choose to make threshold results closest to majority of objects in samples
+-	sigma_val = 2.5 ## recommend 0.5-4
+-	thresh = 'otsu' ## or 'yen' or 'tri' or 'otsu', must be string matching those three choices exactly
+-	pix_micron = 0.070556640625 ## for 60x img, must be updated to your microscopes setting
+-	
+-	os.system("mkdir _figs")
+-	print("\nOpening file: ", fn)
+-
+-	fname, img = tif_read(fn)
+-
+-	dilate_selem = morphology.disk(dil_s) 
+-	thresh_img = threshold(img, sigma_val, thresh, dilate_selem, fname)
+-	labeledImg = measure.label(thresh_img)
+-	
+-	prop_df = getCondensateMeasurements(labeledImg, img, pix_micron)
+-	label_img(img, labeledImg, prop_df, fname)
+-	prop_df.to_csv('_figs/%s_data.csv' % fname)
+-
+-	dilate_s = 'morphology.disk(%s)' % dil_s
+-	saveRunValues(fn, fname, pix_micron, dilate_s, sigma_val, thresh)
+-
+-
+-def tif_read(fn):
+-	'''Reads in the .tif file associated with the filename called with the script. 
+-	Returns the filename without the extension and the image as a numpy array.'''
+-	basdir, basename = os.path.split(fn)
+-	fname, fext = os.path.splitext(basename)
+-	img = img_as_uint(io.imread(fn))
+-	return fname, img
+-
+-
+-def threshold(img, sigma, thresh, dilate_selem, fn):
+-	'''Applies an edge-based threshold to the image. The ideal threshold for the sample should be
+-	decided by visual confirmation with the raw image. Once the image is thresholded, it is passed through
+-	some binary operations to clean it and increase the size of the objects (as the edge-based threshold
+-	otherwise tends to underestimate the size of objects).'''
+-	gauss_filtered_img = filters.gaussian(img, sigma=sigma)
+-
+-	edges = filters.sobel(gauss_filtered_img)
+-	if thresh == 'otsu':
+-		thresh_val = filters.threshold_otsu(edges)
+-	elif thresh == 'yen':
+-		thresh_val = filters.threshold_yen(edges)
+-	elif thresh == 'tri':
+-		thresh_val = filters.threshold_triangle(edges)
+-
+-	maskImg = edges > thresh_val
+-
+-	thin = morphology.skeletonize(maskImg)
+-	filled = ndi.binary_fill_holes(thin)
+-	cleaned = morphology.binary_opening(filled)
+-	cleaned = morphology.binary_dilation(cleaned, selem=dilate_selem)
+-
+-	## The following are optional diagnostic images
+-	# io.imwrite('_figs/%s_Edgethresh.tif' % fn, img_as_uint(maskImg), format = 'tif')
+-	# io.imwrite('_figs/%s_thinEdgethresh.tif' % fn, img_as_uint(thin), format = 'tif')
+-	# io.imwrite('_figs/%s_fillEdgethresh.png' % fn, img_as_uint(filled), format = 'png')
+-	# io.imwrite('_figs/%s_thresh.png' % fn, img_as_uint(cleaned), format = 'png')  
+-	return cleaned
+-
+-
+-def getCondensateMeasurements(labeledImg, img, pix_micron):
+-	'''Gets the below meeasurements for each labeled object in the image. Stores the information
+-	in a dataframe.'''
+-	props = measure.regionprops(labeledImg,img)
+-
+-	areas = [r.area for r in props]
+-	meanIntensities = [r.mean_intensity for r in props]
+-	eqDiam = [r.equivalent_diameter for r in props]
+-	eccentricity = [r.eccentricity for r in props]
+-	label = [r.label for r in props]
+-	bbox = [r.bbox for r in props]
+-
+-	eqDiam = [i * pix_micron for i in eqDiam]
+-
+-	props_dict = {'Label':label, 'Areas (pix^2)': areas, 'Mean Intensity':meanIntensities, 
+-	'Equivalent Diameter (micron)':eqDiam, 'Eccentricity': eccentricity, 'BBox coords (pix)':bbox}
+-	df = pd.DataFrame(props_dict)
+-	return df
+-
+-
+-def draw_blobs(img, labeledImg):
+-	'''Draws the outline of detected objects in red.'''
+-	vmin, vmax = np.percentile(img, q=(0.05, 99.95))
+-	img_equalized = exposure.rescale_intensity(img, in_range=(vmin, vmax), out_range=np.float32)
+-	img_equalized = exposure.equalize_adapthist(img_equalized)
+-	img = color.gray2rgb(img_as_ubyte(img_equalized))
+-	edges = filters.sobel(labeledImg) > 0.
+-	img[edges] = (220, 20, 20)
+-	return img
+-
+-
+-def label_img(img, labeledImg, df, fn):
+-	'''Creates a diagnostic image in which detected objects are labeled with a numerical ID on the original iamge. 
+-	The ID corresponds to the ID on the on output csv file with the measurements of each object. The original image 
+-	has histogram equalization applied to improve visibility.'''
+-	x_coord = [num[-1] for num in df['BBox coords (pix)']]
+-	y_coord = [num[0] for num in df['BBox coords (pix)']]
+-	label = df['Label'].tolist()
+-
+-	img_blobs = draw_blobs(img, labeledImg)
+-
+-	fig, ax = plt.subplots(ncols=1, nrows=1, figsize=(10, 10))
+-	ax.imshow(img_blobs)
+-	for i in range(len(x_coord)):
+-		ax.text(x_coord[i],y_coord[i],str(label[i]),fontsize=15, color='palegoldenrod')
+-
+-	ax.set_title('Detected condensates (red) on droplet image')
+-	fig.tight_layout()
+-	fig.savefig('_figs/%s_compimg.%s' % (fn.replace("/","__"), 'png'), dpi=700)
+-	plt.close()
+-
+-
+-def saveRunValues(fn, fname, pix_m, dilate_selem, sigma, thresh):
+-	'''Saves the user-input parameters to a csv file for reproducibility and diagnostic purposes.'''
+-	dict_vals = {'filename': [fn], 'pix to micron': [pix_m], 'dilation selem': [dilate_selem], 'thresh sigma': [sigma], 
+-		'threshold type': [thresh]} 
+-	temp_df = pd.DataFrame(dict_vals)
+-	temp_df.to_csv('_figs/%s_runvalues.csv' % fname)
+-
+-
+-
+-
+-
+-
++from pathlib import Path
+ 
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ 
++from condensate_detection import main
+ 
+ 
+-if __name__ == '__main__':
+-	main()
+\ No newline at end of file
++if __name__ == "__main__":
++    raise SystemExit(main(sys.argv[1:]))
+diff --git a/forTifs/tif_edge_detectCondensates.py b/forTifs/tif_edge_detectCondensates.py
+index 4b1a23f68beb5a3b6188010bef6e30decd84ae2b..2621f86333f6ba0534701c531775f77ceec8d5b8 100644
+--- a/forTifs/tif_edge_detectCondensates.py
++++ b/forTifs/tif_edge_detectCondensates.py
+@@ -1,209 +1,13 @@
+-__author__ = "Melissa A. Klocke"
+-__email__ = "klocke@ucr.edu"
+-__version__ = "1.0"
+-
++#!/usr/bin/env python3
++"""Backward-compatible TIFF entry point: condensate detection with watershed."""
+ 
+ import sys
+-import os
+-import imageio as io
+-from nd2reader import ND2Reader
+-import matplotlib.pyplot as plt
+-
+-import numpy as np
+-import pandas as pd
+-from scipy import ndimage as ndi
+-from skimage import (color, filters, measure, morphology, segmentation, segmentation, exposure)
+-from skimage.util import img_as_ubyte, img_as_uint, invert
+-from skimage.feature import peak_local_max
+-
+-
+-'''This script measures the area, approximate diameter, eccentricity, and number of fluorescently labeled blobs in a
+-Nikon nd2 epifluorescence micrograph. The approach is to separate the objects from the backgroun by an edge-based
+-threshold. This limits the measurements of objects outside the plane of focus, as those objects cannot be accurately measured.
+-This version separates nearby or touching objects using a watershed algorithm, which is more reliable if the objects are all 
+-of a similar size. Please also see "edgeDetect_noSegmentation.py" for a version of this script without watershed segmentation.
+-All user-input parameters are located in the main function and saved to csv for reproducibility and reference. There are 
+-additional lines of code throughout the functions to create more diagnostic images which can be included or commented out as 
+-desired. Further description of each function can be found below.
+-
+-Call the script with "python edge_detectCondensates.py $tif_filename" where $tif_filename is your file. 
+-Call the script on 8 random images in a folder with "bash runt_DetectRandom8files_condensates.sh". 
+-Must have both scripts in the same directory as the .tif files.'''
+-
+-
+-def main():
+-	if len(sys.argv)==1:
+-		print("Need to specify file to process as a parameter.")
+-		print("   Exiting")
+-		exit()
+-
+-	fn = sys.argv[1] 
+-
+-	dil_s = 5 ## used for binary dilation of cleaned, thresholded image. Choose to make threshold results closest to majority of objects in samples
+-	sigma_val = 2.5 ## recommend 0.5-4
+-	thresh = 'otsu' ## or 'yen' or 'tri' or 'otsu', must be string matching those three choices exactly
+-	footprint=np.ones((30, 30))	# used in watershed segmentation, adjusted based on the size of your objects of interest in pixels
+-	min_s = 20	## used in watershed segmentation, will help merge local minima 
+-	pix_micron = 0.070556640625 ## for 60x img, must be updated to your microscopes setting
+-
+-	os.system("mkdir _figs")
+-	print("\nOpening file: ", fn)
+-
+-	fname, img = tif_read(fn) 
+-
+-	dilate_selem = morphology.disk(dil_s)
+-	thresh_img = threshold(img, sigma_val, thresh, dilate_selem, fname)
+-
+-	minDilation_selem = morphology.disk(min_s)
+-	labeledImg, prop_df = watershed(img, thresh_img, sigma_val, footprint, minDilation_selem, pix_micron, fname)
+-
+-	label_img(img, labeledImg, prop_df, fname)
+-	prop_df.to_csv('_figs/%s_data.csv' % fname)
+-
+-	dilate_s = 'morphology.disk(%s)' % dil_s
+-	minDilation_s = 'morphology.disk(%s)' % min_s
+-	saveRunValues(fn, fname, pix_micron, dilate_s, sigma_val, thresh, footprint.shape, minDilation_s)
+-
+-
+-def tif_read(fn):
+-	'''Reads in the .tif file associated with the filename called with the script. 
+-	Returns the filename without the extension and the image as a numpy array.'''
+-	basdir, basename = os.path.split(fn)
+-	fname, fext = os.path.splitext(basename)
+-	img = img_as_uint(io.imread(fn))
+-	return fname, img
+-
+-
+-def threshold(img, sigma, thresh, dilate_selem, fn):
+-	'''Applies an edge-based threshold to the image. The ideal threshold for the sample should be
+-	decided by visual confirmation with the raw image. Once the image is thresholded, it is passed through
+-	some binary operations to clean it and increase the size of the objects (as the edge-based threshold
+-	otherwise tends to underestimate the size of objects).'''
+-	gauss_filtered_img = filters.gaussian(img, sigma=sigma)
+-
+-	edges = filters.sobel(gauss_filtered_img)
+-	if thresh == 'otsu':
+-		thresh_val = filters.threshold_otsu(edges)
+-	elif thresh == 'yen':
+-		thresh_val = filters.threshold_yen(edges)
+-	elif thresh == 'tri':
+-		thresh_val = filters.threshold_triangle(edges)
+-
+-	maskImg = edges > thresh_val
+-
+-	thin = morphology.skeletonize(maskImg)
+-	filled = ndi.binary_fill_holes(thin)
+-	cleaned = morphology.binary_opening(filled)
+-	cleaned = morphology.binary_dilation(cleaned, selem=dilate_selem)
+-
+-	## The following are optional diagnostic images
+-	# io.imwrite('_figs/%s_Edgethresh.tif' % fn, img_as_uint(maskImg), format = 'tif')
+-	# io.imwrite('_figs/%s_thinEdgethresh.tif' % fn, img_as_uint(thin), format = 'tif')
+-	# io.imwrite('_figs/%s_fillEdgethresh.png' % fn, img_as_uint(filled), format = 'png')
+-	# io.imwrite('_figs/%s_thresh.png' % fn, img_as_uint(cleaned), format = 'png')  
+-	return cleaned
+-
+-
+-def getCondensateMeasurements(labels_localmax_markers, img, pix_micron):
+-	'''Gets the below meeasurements for each labeled object in the image. Stores the information
+-	in a dataframe.'''
+-	props = measure.regionprops(labels_localmax_markers,img)
+-
+-	areas = [r.area for r in props]
+-	meanIntensities = [r.mean_intensity for r in props]
+-	eqDiam = [r.equivalent_diameter for r in props]
+-	centroid = [r.centroid for r in props]
+-	eccentricity = [r.eccentricity for r in props]
+-	label = [r.label for r in props]
+-	bbox = [r.bbox for r in props]
+-
+-	eqDiam = [i * pix_micron for i in eqDiam]
+-
+-	props_dict = {'Label':label, 'Areas (pix^2)': areas, 'Mean Intensity':meanIntensities, 
+-	'Equivalent Diameter (micron)':eqDiam, 'Eccentricity': eccentricity, 'BBox coords (pix)':bbox}
+-	df = pd.DataFrame(props_dict)
+-	return df
+-
+-
+-def watershed(img, thresh, sigma, fp, selem, pix_micron, fn):
+-	'''Segments objects in the image which are near or touching. This function has been adapted from a method
+-	in Alon Oyler-Yaniv's DIP workshop notebooks: https://github.com/alonyan/DIP
+-	Both the "fp" and "selem" can be adjusted to improve segmentation based on the size of the objects in the 
+-	image. Most effective for objects which are relatively uniform in size. If objects vary widely in size, 
+-	consider using the "edgeDetect_noSegmentation.py" script which does not apply segmentation to avoid over- or
+-	under-segmentation.'''
+-	masked_image = img * thresh
+-	smoothed_masked_image = filters.gaussian(masked_image, sigma=sigma)
+-	inverted_smoothed_masked_image = invert(smoothed_masked_image)
+-
+-	image_to_watershed = inverted_smoothed_masked_image
+-
+-	imagePeaks = peak_local_max(-image_to_watershed, footprint=fp)
+-	MaskedImagePeaks = np.zeros_like(img, dtype=bool)
+-	MaskedImagePeaks[tuple(imagePeaks.T)] = True
+-
+-	peakMask = morphology.dilation(MaskedImagePeaks, selem)
+-	markers = measure.label(peakMask)
+-
+-	labels_localmax_markers = segmentation.watershed(image_to_watershed, markers, watershed_line=1, mask=thresh)
+-	df = getCondensateMeasurements(labels_localmax_markers, img, pix_micron)
+-
+-	## The following are optional diagnostic images
+-	# io.imwrite('_figs/%s_thresh.png' % fn, final_img, format = 'png') 
+-	# plt.imsave('_figs/%s_watershed_edges.png' % fn, filters.sobel(labels_localmax_markers), cmap='nipy_spectral')
+-	# plt.imsave('_figs/%s_watershed.png' % fn, labels_localmax_markers, cmap='nipy_spectral')
+-	# io.imwrite('_figs/%s_watershed.png' % fn, labels_localmax_markers, format = 'png')
+-	# io.imwrite('_figs/%s_watershed_edges.png' % fn, filters.sobel(labels_localmax_markers), format = 'png')
+-	return labels_localmax_markers, df
+-
+-
+-def draw_blobs(img, labeledImg):
+-	'''Draws the outline of detected objects in red.'''
+-	vmin, vmax = np.percentile(img, q=(0.05, 99.95))
+-	img_equalized = exposure.rescale_intensity(img, in_range=(vmin, vmax), out_range=np.float32)
+-	img_equalized = exposure.equalize_adapthist(img_equalized)
+-	img = color.gray2rgb(img_as_ubyte(img_equalized))
+-	edges = filters.sobel(labeledImg) > 0.
+-	img[edges] = (220, 20, 20)
+-	return img
+-
+-
+-def label_img(img, labeledImg, df, fn):
+-	'''Creates a diagnostic image in which detected objects are labeled with a numerical ID on the original iamge. 
+-	The ID corresponds to the ID on the on output csv file with the measurements of each object. The original image 
+-	has histogram equalization applied to improve visibility.'''
+-	x_coord = [num[-1] for num in df['BBox coords (pix)']]
+-	y_coord = [num[0] for num in df['BBox coords (pix)']]
+-	label = df['Label'].tolist()
+-
+-	img_blobs = draw_blobs(img, labeledImg)
+-
+-	fig, ax = plt.subplots(ncols=1, nrows=1, figsize=(10, 10))
+-	ax.imshow(img_blobs)
+-	for i in range(len(x_coord)):
+-		ax.text(x_coord[i],y_coord[i],str(label[i]),fontsize=15, color='palegoldenrod')
+-
+-	ax.set_title('Detected condensates (red) on droplet image')
+-	fig.tight_layout()
+-	fig.savefig('_figs/%s_compimg.%s' % (fn.replace("/","__"), 'png'), dpi=700)
+-	plt.close()
+-
+-
+-def saveRunValues(fn, fname, pix_m, dilate_selem, sigma, thresh, fp, minDilation_selem):
+-	'''Saves the user-input parameters to a csv file for reproducibility and diagnostic purposes.'''
+-	dict_vals = {'filename': [fn], 'pix to micron': [pix_m], 'dilation selem': [dilate_selem], 'thresh, watershed sigma value': [sigma], 
+-		'threshold type': [thresh], 'watershed footprint': [fp], 'merging minimum dilation selem': [minDilation_selem]} 
+-	temp_df = pd.DataFrame(dict_vals)
+-	temp_df.to_csv('_figs/%s_runvalues.csv' % fname)
+-
+-
+-
+-
+-
+-
++from pathlib import Path
+ 
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ 
++from condensate_detection import main
+ 
+ 
+-if __name__ == '__main__':
+-    main()
+\ No newline at end of file
++if __name__ == "__main__":
++    raise SystemExit(main(["--watershed", *sys.argv[1:]]))
+diff --git a/runDetectRandom8files_condensates.sh b/runDetectRandom8files_condensates.sh
+old mode 100644
+new mode 100755
+index 341f1eb8dbd5c60e99c3676f5dc921aba7e7c527..88916cbbcf2ea2f87a1a69c15e41b6c7baf147c3
+--- a/runDetectRandom8files_condensates.sh
++++ b/runDetectRandom8files_condensates.sh
+@@ -1,5 +1,9 @@
+-# To detect condensates in 8 random images within the directory
++#!/usr/bin/env bash
++set -euo pipefail
+ 
+-# ls *.nd2 | sort -R | tail -n8 | while read file ; do python edge_detectCondensates.py $file ; done
+-
+-ls *.nd2 | sort -R | tail -n8 | while read file ; do python edgeDetect_noSegmentation.py $file ; done
+\ No newline at end of file
++# Detect condensates in up to 8 random ND2 images in the current directory.
++# Add --watershed after the script name below if watershed splitting is desired.
++find . -maxdepth 1 -type f -iname '*.nd2' -print0 |
++  shuf -z |
++  head -z -n 8 |
++  xargs -0 -r -I{} python edgeDetect_noSegmentation.py "{}"
+ 
+EOF
+)

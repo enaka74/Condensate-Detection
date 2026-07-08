@@ -1,140 +1,128 @@
 # Condensate-Detection
 
-Python scripts for detecting condensates (blob-like objects) in fluorescence microscopy images using edge-based thresholding, then exporting measurements such as area, equivalent diameter, and eccentricity.
+Python tools for detecting condensates (blob-like fluorescent objects) in microscopy images. The repository now has one shared implementation, `condensate_detection.py`, plus the original script names as backward-compatible wrappers.
 
-## 1) Input
+## Supported inputs
 
-This repository provides two pipelines: **ND2** and **TIFF**.
+- Nikon ND2: `.nd2`
+- TIFF-like images: `.tif`, `.tiff`
+- JPEG2000-like images: `.jp2`, `.j2k`, `.jpf`, `.jpx` when the installed `imageio` backend can decode them
 
-- ND2 input (Nikon `.nd2`)
-  - `edgeDetect_noSegmentation.py` (no watershed)
-  - `edge_detectCondensates.py` (with watershed)
-- TIFF input (`.tif` / `.tiff`)
-  - `forTifs/tif_edgeDetect_noSegmentation.py` (no watershed)
-  - `forTifs/tif_edge_detectCondensates.py` (with watershed)
+ND2 files are read directly; ND2-to-TIFF conversion is not required.
 
-### Format notes
+## Main commands
 
-- ND2 scripts read files directly via `ND2Reader(fn)`, so **ND2 → TIFF conversion is not required**.
-- TIFF scripts read via `imageio.imread(fn)`, so any image that your `imageio` backend can decode as TIFF can be processed.
+### Unified CLI
 
-## 2) Output
+```bash
+python condensate_detection.py path/to/image.nd2
+python condensate_detection.py path/to/image.tif --pix-micron 0.070556640625
+python condensate_detection.py path/to/image.nd2 --watershed
+```
 
-Each run mainly generates the following under `_figs/`:
+### Backward-compatible wrappers
+
+```bash
+python edgeDetect_noSegmentation.py path/to/image.nd2
+python edge_detectCondensates.py path/to/image.nd2
+python forTifs/tif_edgeDetect_noSegmentation.py path/to/image.tif --pix-micron 0.070556640625
+python forTifs/tif_edge_detectCondensates.py path/to/image.tif --pix-micron 0.070556640625
+```
+
+The watershed wrappers automatically pass `--watershed` to the shared pipeline.
+
+## Common options
+
+```text
+--watershed                 Split nearby objects with marker watershed
+--output-dir _figs          Output directory
+--clear-output              Remove the output directory before this run
+--sigma 2.5                 Gaussian smoothing sigma
+--threshold otsu            Edge threshold: otsu, yen, or tri
+--dilation-radius 5         Disk radius for binary dilation after edge filling
+--watershed-footprint 30    Square footprint size for local peak detection
+--peak-merge-radius 20      Disk radius for merging nearby watershed peaks
+--pix-micron VALUE          Pixel size in microns; overrides metadata/defaults
+--channel INDEX             Channel index for multichannel arrays
+--z-index INDEX             Z/slice index for stacks
+--frame-index INDEX         ND2/time-series frame index, default 0
+```
+
+## Output
+
+Each run writes the following files under `_figs/` by default:
 
 - `*_data.csv`: per-object measurements
   - Label
   - Areas (pix^2)
   - Mean Intensity
-  - Equivalent Diameter (micron)
+  - Equivalent Diameter (pix)
   - Eccentricity
+  - Centroid row/col (pix)
   - BBox coords (pix)
-- `*_compimg.png`: diagnostic overlay image (red boundaries + label IDs)
-- `*_runvalues.csv`: run parameters (threshold mode, sigma, scale, etc.)
+  - Area (micron^2), when pixel size is known
+  - Equivalent Diameter (micron), when pixel size is known
+- `*_compimg.png`: diagnostic overlay image with red boundaries and label IDs
+- `*_runvalues.csv`: parameters and selected image-plane metadata
 
-## 3) Minimal commands
+For ND2 input, the pipeline tries to read `pixel_microns` from ND2 metadata. For TIFF/JPEG2000 input, pass `--pix-micron` when micron-based measurements are needed.
 
-### Single file
+## Algorithm summary
 
-- ND2 (no watershed)
-```bash
-python edgeDetect_noSegmentation.py path/to/image.nd2
-```
+The default segmentation path is intentionally close to the original pipeline:
 
-- ND2 (with watershed)
-```bash
-python edge_detectCondensates.py path/to/image.nd2
-```
+1. Convert the selected image plane to floating point for processing.
+2. Gaussian smooth the image.
+3. Compute Sobel edge magnitude.
+4. Threshold edges with Otsu, Yen, or Triangle thresholding.
+5. Skeletonize the edge mask.
+6. Fill holes.
+7. Binary open and dilate the mask.
+8. Label connected components.
 
-- TIFF (no watershed)
-```bash
-python forTifs/tif_edgeDetect_noSegmentation.py path/to/image.tif
-```
+With `--watershed`, the mask from steps 1-7 is kept, but labels are split by a marker watershed. Bright intensity peaks inside the mask are found with `peak_local_max`, nearby peaks are merged, and watershed is run on negative smoothed intensity so bright condensate centers act as basins.
 
-- TIFF (with watershed)
-```bash
-python forTifs/tif_edge_detectCondensates.py path/to/image.tif
-```
+Major changes from the original scripts:
 
-### 8 random files from a folder
+- One shared implementation prevents ND2/TIFF script drift.
+- Modern `scikit-image` `footprint=` calls replace deprecated `selem=` calls.
+- TIFF scripts no longer require `nd2reader` merely to start.
+- TIFF pixel size is no longer hard-coded; pass `--pix-micron` instead.
+- Area in µm² and centroids are included when applicable.
+- Multichannel/stack inputs can be selected with `--channel`, `--z-index`, and `--frame-index`.
+- Empty detections and unknown pixel sizes produce warnings instead of silent misleading measurements.
 
-- ND2 batch:
+## Batch examples
+
+ND2, up to 8 random files in the current directory:
+
 ```bash
 bash runDetectRandom8files_condensates.sh
 ```
 
-- TIFF batch (with caveat):
+TIFF, up to 8 random files in the current directory:
+
 ```bash
 bash forTifs/runt_DetectRandom8files_condensates.sh
 ```
 
-> Note: `forTifs/runt_DetectRandom8files_condensates.sh` currently uses `ls *.nd2`, which is inconsistent for TIFF workflows. Update it to `*.tif`/`*.tiff` for TIFF batch runs.
+The shell scripts quote filenames and avoid parsing `ls` output.
 
-## 4) Where key parameters are defined
+## Google Colab batch processing
 
-All scripts define user-tunable parameters near the top of `main()`.
+```bash
+pip install -r requirements.txt
+python colab_drive_batch_runner.py \
+  --drive-folder-link "https://drive.google.com/drive/folders/<FOLDER_ID>" \
+  --repo-root "/content/Condensate-Detection" \
+  --mount-drive \
+  --clear-output \
+  --pix-micron 0.070556640625
+```
 
-### Shared parameters (ND2 / TIFF)
-
-- `dil_s`: dilation radius for binary mask (`morphology.disk(dil_s)`)
-- `sigma_val`: Gaussian smoothing sigma
-- `thresh`: threshold type (`'otsu'`, `'yen'`, `'tri'`)
-
-### Watershed-only parameters
-
-- `footprint=np.ones((30, 30))`: neighborhood for local maxima detection
-- `min_s`: dilation size for peak merging (`morphology.disk(min_s)`)
-
-### Pixel-to-micron scale
-
-- ND2 scripts: auto-read from `img.metadata['pixel_microns']`
-- TIFF scripts: manual constant `pix_micron = 0.070556640625` (must be adjusted to your microscope settings)
-
-### Run logging
-
-These values are saved to `*_runvalues.csv` for reproducibility.
-
-## 5) Typical failure causes (dependencies, paths, formats)
-
-### Missing dependencies
-
-- `ModuleNotFoundError: nd2reader` for ND2 pipeline
-- Missing packages such as `scikit-image`, `scipy`, `pandas`, `matplotlib`, `imageio`
-
-### Path / working directory issues
-
-- Running without an input argument exits immediately (`Need to specify file...`)
-- Wrong relative path to input file
-- Batch scripts rely on `ls *.xxx` in the current directory; running from the wrong directory can yield zero files
-
-### File format / content issues
-
-- Passing TIFF to ND2 script or ND2 to TIFF script
-- ND2 code path uses `img[0]`, which is effectively a 2D-frame assumption for some ND2 layouts
-- In TIFF scripts, incorrect `pix_micron` causes wrong micron-converted measurements
-
-### Library compatibility issues
-
-- The code uses older `scikit-image` call styles such as `binary_dilation(..., selem=...)`; newer versions may expect `footprint=`.
-
-## Is ND2 → TIFF conversion required?
-
-**No (not required).**
-
-- ND2 scripts read `.nd2` directly with `ND2Reader`.
-- Convert only if your workflow/tools require TIFF.
-
-## Does JPEG2000 work?
-
-**Conditionally, not guaranteed.**
-
-- TIFF pipeline uses `imageio.imread(fn)`, so JPEG2000 (`.jp2`, etc.) only works if the runtime backend can decode it.
-- This repository has no explicit JPEG2000-specific decoder configuration or tests.
-- If decoding fails, convert to TIFF first.
+Add `--watershed` to use watershed segmentation. The Colab runner writes per-image logs under `_figs/logs/` and copies `_figs` to the requested output directory.
 
 ## Dependencies
-
-Use:
 
 ```bash
 pip install -r requirements.txt
@@ -145,45 +133,3 @@ Or manually:
 ```bash
 pip install numpy pandas scipy scikit-image matplotlib imageio nd2reader gdown
 ```
-
-## Google Colab: batch processing from a Drive folder link
-
-Added helper script:
-
-- `colab_drive_batch_runner.py`
-
-It performs:
-
-1. Download images from a Google Drive folder link (`gdown`)
-2. Auto-select existing scripts by file extension
-   - `.nd2` → ND2 scripts
-   - `.tif/.tiff` → TIFF scripts
-   - `.jp2/.j2k/.jpf/.jpx` → TIFF scripts (only if `imageio` can decode)
-3. Copy `_figs` outputs to a Drive destination folder
-
-### Minimal Colab usage
-
-```bash
-pip install -r requirements.txt
-python colab_drive_batch_runner.py \
-  --drive-folder-link "https://drive.google.com/drive/folders/<FOLDER_ID>" \
-  --repo-root "/content/Condensate-Detection" \
-  --mount-drive
-```
-
-With watershed:
-
-```bash
-python colab_drive_batch_runner.py \
-  --drive-folder-link "https://drive.google.com/drive/folders/<FOLDER_ID>" \
-  --repo-root "/content/Condensate-Detection" \
-  --mount-drive \
-  --watershed
-```
-
-Main options:
-
-- `--download-dir`: local input download directory (default: `/content/condensate_input`)
-- `--output-dir`: output destination (default: `/content/drive/MyDrive/condensate_outputs`)
-
-> Note: JPEG2000 support is decoder-dependent in your environment. If reading fails, convert to TIFF.

@@ -55,7 +55,7 @@ def select_script(extension: str, watershed: bool) -> str:
     return ""
 
 
-def run_batch(repo_root: Path, input_root: Path, watershed: bool) -> tuple[list[Path], list[Path]]:
+def run_batch(repo_root: Path, input_root: Path, watershed: bool, extra_args: list[str]) -> tuple[list[Path], list[Path]]:
     success, failed = [], []
     for path in sorted(input_root.rglob("*")):
         if not path.is_file():
@@ -64,9 +64,13 @@ def run_batch(repo_root: Path, input_root: Path, watershed: bool) -> tuple[list[
         if not script:
             continue
 
-        cmd = [sys.executable, script, str(path.resolve())]
+        cmd = [sys.executable, script, str(path.resolve()), *extra_args]
         print("[RUN]", " ".join(cmd))
-        result = subprocess.run(cmd, cwd=repo_root, text=True)
+        result = subprocess.run(cmd, cwd=repo_root, text=True, capture_output=True)
+        log_dir = repo_root / "_figs" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{path.stem}.log"
+        log_path.write_text(result.stdout + "\n" + result.stderr)
         if result.returncode == 0:
             success.append(path)
         else:
@@ -101,16 +105,24 @@ def main() -> None:
     parser.add_argument("--output-dir", default="/content/drive/MyDrive/condensate_outputs", help="Output directory")
     parser.add_argument("--watershed", action="store_true", help="Use watershed scripts")
     parser.add_argument("--mount-drive", action="store_true", help="Mount /content/drive")
+    parser.add_argument("--pix-micron", type=float, default=None, help="Pixel size in microns for TIFF/JPEG2000 inputs")
+    parser.add_argument("--clear-output", action="store_true", help="Clear repo _figs before processing")
     args = parser.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
     download_dir = Path(args.download_dir).resolve()
     output_dir = Path(args.output_dir).resolve()
 
+    if args.clear_output:
+        shutil.rmtree(repo_root / "_figs", ignore_errors=True)
+
     maybe_mount_drive(args.mount_drive)
     download_drive_folder(args.drive_folder_link, download_dir)
 
-    success, failed = run_batch(repo_root, download_dir, args.watershed)
+    extra_args = []
+    if args.pix_micron is not None:
+        extra_args.extend(["--pix-micron", str(args.pix_micron)])
+    success, failed = run_batch(repo_root, download_dir, args.watershed, extra_args)
     run_dir = export_results(repo_root, output_dir)
 
     print("\n=== Summary ===")

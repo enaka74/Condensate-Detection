@@ -1,5 +1,9 @@
-# To detect condensates in 8 random images within the directory
+#!/usr/bin/env bash
+set -euo pipefail
 
-ls *.nd2 | sort -R | tail -n8 | while read file ; do python tif_edge_detectCondensates.py $file ; done
-
-# ls *.nd2 | sort -R | tail -n8 | while read file ; do python tif_edgeDetect_noSegmentation.py $file ; done
+# Detect condensates in up to 8 random TIFF images in the current directory.
+# Add --watershed after the script name below if watershed splitting is desired.
+find . -maxdepth 1 -type f \( -iname '*.tif' -o -iname '*.tiff' \) -print0 |
+  shuf -z |
+  head -z -n 8 |
+  xargs -0 -r -I{} python tif_edgeDetect_noSegmentation.py "{}"
