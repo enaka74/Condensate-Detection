@@ -2,6 +2,17 @@
 
 Python scripts for detecting condensates (blob-like objects) in fluorescence microscopy images using edge-based thresholding, then exporting measurements such as area, equivalent diameter, and eccentricity.
 
+## Water-in-oil droplets: FAM condensates + Cy5 time series
+
+A new, separate pipeline handles ND2 time lapse, multiple XY positions and Z planes, reading **one acquisition frame at a time**. It detects water droplets from bright field when available, otherwise FAM; measures FAM puncta and Cy5 in stable per-droplet ROIs; and writes results incrementally to a selected Google Drive folder in Colab.
+
+- [Open in Colab](https://colab.research.google.com/github/enaka74/Condensate-Detection/blob/feat/droplet-timeseries/notebooks/droplet_analysis_colab.ipynb)
+- [Japanese instructions and measurement definitions](docs/DROPLETS_JA.md)
+- CLI: `python droplet_analysis.py input.nd2 --config droplet_config.json --output results`
+- Install **`requirements-droplets.txt`** in a separate environment for this pipeline.
+
+Z planes are analyzed independently: counts are 2D, **not 3D counts**, and must not be summed across Z. Apparent spot size is not a calibrated physical particle diameter. The legacy scripts below remain unchanged.
+
 ## 1) Input
 
 This repository provides two pipelines: **ND2** and **TIFF**.

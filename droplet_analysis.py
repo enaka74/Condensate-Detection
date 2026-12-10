@@ -1,0 +1,500 @@
+"""Plane-streamed ND2 analysis of FAM condensates and Cy5 in water droplets.
+
+Measurements are 2D apparent quantities. IDs are local to (position, z).
+No projection, 3D counting, intensity rescaling, or bleaching correction is applied.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import importlib.metadata
+import json
+import hashlib
+from pathlib import Path
+import uuid
+
+import numpy as np
+from scipy import ndimage as ndi
+from skimage import feature, filters, measure, morphology, segmentation, transform
+from skimage.registration import phase_cross_correlation
+
+
+@dataclass
+class Config:
+    fam_channel: str = 'auto'
+    cy5_channel: str = 'auto'
+    bf_channel: str = 'auto'  # 'none' forces FAM boundary detection
+    boundary_source: str = 'auto'  # auto / fam / bf
+    z_indices: list[int] | None = None  # None = every plane, independently
+    positions: list[int] | None = None
+    max_timepoints: int | None = None
+    pixel_size_um: float | None = None
+    droplet_min_diameter_um: float = 8.0
+    droplet_max_diameter_um: float = 180.0
+    droplet_threshold_sigma: float = 3.0
+    droplet_boundary_fraction: float = 0.35
+    droplet_min_solidity: float = 0.80
+    boundary_downsample: int = 4
+    edge_exclusion_um: float = 1.5
+    background_ring_um: float = 4.0
+    spot_smooth_um: float = 0.25
+    spot_background_um: float = 2.0
+    spot_threshold_sigma: float = 4.0
+    spot_min_relative_excess: float = 0.10
+    spot_min_area_px: int = 3
+    spot_max_diameter_um: float = 8.0
+    spot_peak_distance_um: float = 0.6
+    dilute_guard_um: float = 0.5
+    apparent_size_warning_um: float = 0.8  # heuristic QC, NOT optical calibration
+    registration: bool = True
+    max_shift_um: float = 3.0
+    overlay_every: int = 10
+    min_background_pixels: int = 100
+
+    def validate(self):
+        positive = ('droplet_min_diameter_um', 'droplet_max_diameter_um',
+                    'droplet_threshold_sigma', 'background_ring_um',
+                    'spot_smooth_um', 'spot_background_um', 'spot_threshold_sigma',
+                    'spot_max_diameter_um', 'spot_peak_distance_um', 'max_shift_um')
+        for name in positive:
+            if getattr(self, name) <= 0:
+                raise ValueError(f'{name} must be positive')
+        for name in ('edge_exclusion_um', 'dilute_guard_um', 'spot_min_relative_excess'):
+            if getattr(self, name) < 0:
+                raise ValueError(f'{name} must be nonnegative')
+        if self.boundary_downsample < 1 or self.overlay_every < 1 or self.spot_min_area_px < 1:
+            raise ValueError('Downsample, overlay interval and minimum area must be >= 1')
+        if self.max_timepoints is not None and self.max_timepoints < 1:
+            raise ValueError('max_timepoints must be positive')
+        if self.pixel_size_um is not None and self.pixel_size_um <= 0:
+            raise ValueError('pixel_size_um must be positive')
+        if self.boundary_source not in ('auto', 'fam', 'bf'):
+            raise ValueError('boundary_source must be auto, fam or bf')
+        if not 0 < self.droplet_boundary_fraction < 1:
+            raise ValueError('droplet_boundary_fraction must be between 0 and 1')
+        if self.droplet_min_diameter_um >= self.droplet_max_diameter_um:
+            raise ValueError('Droplet minimum diameter must be less than maximum')
+
+
+def robust_sigma(x):
+    x = np.asarray(x)
+    return float(1.4826 * np.median(np.abs(x - np.median(x)))) if x.size else np.nan
+
+
+def resolve_channel(names, choice, kind, optional=False):
+    if choice == 'none' and optional:
+        return None
+    if choice != 'auto':
+        if str(choice).isdigit():
+            i = int(choice)
+            if 0 <= i < len(names):
+                return i
+        matches = [i for i, n in enumerate(names) if n.casefold() == str(choice).casefold()]
+    else:
+        aliases = {'fam': ('fam', 'fitc'), 'cy5': ('cy5',),
+                   'bf': ('bright', 'brightfield', 'transmitted', 'dia', 'bf')}
+        matches = [i for i, n in enumerate(names)
+                   if any(a in n.casefold() for a in aliases[kind])]
+    if len(matches) == 1:
+        return matches[0]
+    if optional and choice == 'auto' and not matches:
+        return None
+    raise ValueError(f'Cannot uniquely resolve {kind}={choice!r} from {names}. Set its exact name or index.')
+
+
+def frame_map(loop_indices):
+    result = {}
+    for i, axes in enumerate(loop_indices):
+        if set(axes) - {'T', 'P', 'Z'}:
+            raise ValueError(f'Unsupported acquisition axes: {axes}')
+        key = tuple(int(axes.get(k, 0)) for k in ('P', 'Z', 'T'))
+        if key in result:
+            raise ValueError(f'Duplicate frame coordinates: {key}')
+        result[key] = i
+    return result
+
+
+def small_image(img, factor):
+    return ndi.gaussian_filter(img.astype(np.float32), max(0.5, factor / 2))[::factor, ::factor]
+
+
+def detect_droplets(img, px, cfg, source='fam'):
+    """Detect large droplets separately from small FAM puncta; use coarse masks."""
+    d = cfg.boundary_downsample
+    a = small_image(img, d)
+    scale = px * d
+    amin = np.pi * (cfg.droplet_min_diameter_um / scale / 2) ** 2
+    if source == 'bf':
+        # Closed transmitted-light edges. Needs validation on real BF images.
+        lo, hi = np.percentile(a, (1, 99))
+        a = np.clip((a - lo) / max(hi - lo, 1e-6), 0, 1)
+        edges = feature.canny(a, sigma=1.5)
+        edges = morphology.closing(edges, footprint=morphology.disk(2))
+        mask = ndi.binary_fill_holes(edges)
+    else:
+        sm = ndi.gaussian_filter(a, 1.5)
+        # Large scale illumination baseline, preserving the dilute droplet interior.
+        bg = ndi.gaussian_filter(sm, cfg.droplet_max_diameter_um / scale / 2)
+        residual = sm - bg
+        low = residual[residual <= np.percentile(residual, 60)]
+        cutoff = np.median(low) + cfg.droplet_threshold_sigma * max(robust_sigma(low), 1.0)
+        mask = residual > cutoff
+        mask = morphology.closing(mask, footprint=morphology.disk(2))
+        mask = ndi.binary_fill_holes(mask)
+    mask = morphology.remove_small_objects(mask, max_size=max(1, int(amin)-1))
+    distance = ndi.distance_transform_edt(mask)
+    peaks = feature.peak_local_max(distance, min_distance=max(2, int(cfg.droplet_min_diameter_um / scale / 2)),
+                                   labels=mask, exclude_border=False)
+    markers = np.zeros(mask.shape, dtype=np.int32)
+    for i, (y, x) in enumerate(peaks, 1):
+        markers[y, x] = i
+    labels = segmentation.watershed(-distance, markers, mask=mask)
+    kept = np.zeros_like(labels, dtype=np.int32)
+    k = 0
+    for r in measure.regionprops(labels):
+        region = labels == r.label
+        if source == 'fam':
+            # Trim out-of-focus halos using each basin's own fluorescence scale.
+            local_cutoff = max(cutoff, cfg.droplet_boundary_fraction * np.percentile(residual[region], 90))
+            region &= residual > local_cutoff
+            region = ndi.binary_fill_holes(region)
+            pieces = measure.label(region)
+            regions = measure.regionprops(pieces)
+            if not regions:
+                continue
+            r = max(regions, key=lambda q: q.area)
+            region = pieces == r.label
+        diameter = r.equivalent_diameter_area * scale
+        if not cfg.droplet_min_diameter_um <= diameter <= cfg.droplet_max_diameter_um:
+            continue
+        if r.solidity < cfg.droplet_min_solidity:
+            continue
+        k += 1
+        kept[region] = k
+    return transform.resize(kept, img.shape, order=0, preserve_range=True,
+                            anti_aliasing=False).astype(np.int32)
+
+
+def register_labels(reference_small, current, labels, px, cfg):
+    """Translate reference ROIs, never interpolate fluorescence data."""
+    if not cfg.registration:
+        return labels, (0., 0.), 'registration_disabled'
+    d = cfg.boundary_downsample
+    current_small = small_image(current, d)
+    shift, _, _ = phase_cross_correlation(reference_small, current_small,
+                                          upsample_factor=5, normalization=None)
+    motion = -shift * d
+    if not np.all(np.isfinite(motion)) or np.linalg.norm(motion) * px > cfg.max_shift_um:
+        return None, tuple(motion), 'registration_failed'
+    moved = ndi.shift(labels, motion, order=0, mode='constant', cval=0, prefilter=False)
+    return moved, tuple(motion), ''
+
+
+def detect_spots(fam, interior, px, cfg):
+    # Mask-normalized convolution avoids false puncta from the water/oil step.
+    weights = interior.astype(np.float32)
+    values = fam.astype(np.float32) * weights
+    def smooth(sigma):
+        return ndi.gaussian_filter(values, sigma) / np.maximum(ndi.gaussian_filter(weights, sigma), 1e-6)
+    sm = smooth(cfg.spot_smooth_um / px)
+    bg = smooth(cfg.spot_background_um / px)
+    hp = sm - bg
+    vals = hp[interior]
+    if vals.size < 10:
+        return np.zeros(fam.shape, np.int32), np.nan
+    # Robust within-droplet high-pass threshold, plus relative excess threshold.
+    sigma = max(robust_sigma(vals), 1.0)
+    dilute_est = float(np.median(fam[interior]))
+    threshold = max(cfg.spot_threshold_sigma * sigma,
+                    cfg.spot_min_relative_excess * max(dilute_est, 0))
+    mask = interior & (hp > np.median(vals) + threshold)
+    mask = morphology.remove_small_objects(mask, max_size=cfg.spot_min_area_px - 1)
+    peaks = feature.peak_local_max(hp, labels=mask, exclude_border=False,
+                                  min_distance=max(1, round(cfg.spot_peak_distance_um / px)))
+    markers = np.zeros(mask.shape, np.int32)
+    for i, (y, x) in enumerate(peaks, 1):
+        markers[y, x] = i
+    labels = segmentation.watershed(-hp, markers, mask=mask)
+    out = np.zeros_like(labels)
+    n = 0
+    for r in measure.regionprops(labels):
+        if r.area >= cfg.spot_min_area_px and r.equivalent_diameter_area * px <= cfg.spot_max_diameter_um:
+            n += 1
+            out[labels == r.label] = n
+    return out, threshold
+
+
+def mean_or_nan(a):
+    return float(np.mean(a)) if a.size else np.nan
+
+
+def ratio(a, b):
+    return float(a / b) if np.isfinite(a) and np.isfinite(b) and b > 0 else np.nan
+
+
+def quantify(fam, cy5, labels, px, cfg, saturation=65535):
+    rows, spots = [], []
+    spot_image = np.zeros(labels.shape, dtype=np.int32)
+    ring_px = max(1, int(np.ceil(cfg.background_ring_um / px)))
+    for r in measure.regionprops(labels):
+        y0, x0, y1, x1 = r.bbox
+        pad = ring_px + 2
+        y0, x0 = max(0, y0-pad), max(0, x0-pad)
+        y1, x1 = min(labels.shape[0], y1+pad), min(labels.shape[1], x1+pad)
+        sl = np.s_[y0:y1, x0:x1]
+        roi = labels[sl] == r.label
+        f, c = fam[sl].astype(np.float32), cy5[sl].astype(np.float32)
+        interior = ndi.distance_transform_edt(np.pad(roi, 1))[1:-1, 1:-1] > cfg.edge_exclusion_um / px
+        ring = (ndi.distance_transform_edt(~roi) <= ring_px) & (labels[sl] == 0)
+        flags = []
+        if r.bbox[0] == 0 or r.bbox[1] == 0 or r.bbox[2] == labels.shape[0] or r.bbox[3] == labels.shape[1]:
+            flags.append('edge_droplet')
+        if ring.sum() < cfg.min_background_pixels:
+            flags.append('insufficient_background')
+            fbg = cbg = np.nan
+        else:
+            fbg, cbg = float(np.median(f[ring])), float(np.median(c[ring]))
+        spot_labels, threshold = detect_spots(f - (fbg if np.isfinite(fbg) else 0), interior, px, cfg)
+        dense = spot_labels > 0
+        guard = ndi.distance_transform_edt(~dense) <= cfg.dilute_guard_um / px if dense.any() else dense
+        dilute = interior & ~guard & ~dense
+        if interior.sum() < 10:
+            flags.append('insufficient_interior')
+        if dilute.sum() < 10:
+            flags.append('insufficient_dilute')
+        fdil = mean_or_nan(f[dilute]) if dilute.sum() >= 10 else np.nan
+        cdil = mean_or_nan(c[dilute]) if dilute.sum() >= 10 else np.nan
+        fdense, cdense = mean_or_nan(f[dense]), mean_or_nan(c[dense])
+        if not np.isfinite(fdil - fbg) or fdil - fbg <= 0:
+            flags.append('invalid_fam_ratio')
+        sat_f = float(np.mean(f[roi] >= saturation))
+        sat_c = float(np.mean(c[roi] >= saturation))
+        if sat_f or sat_c:
+            flags.append('saturated')
+        p50, p99 = np.percentile(f[interior], (50, 99)) if interior.any() else (np.nan, np.nan)
+        row = dict(droplet_id=int(r.label), centroid_y_px=r.centroid[0], centroid_x_px=r.centroid[1],
+                   droplet_area_um2=r.area*px**2, droplet_diameter_um=r.equivalent_diameter_area*px,
+                   interior_area_um2=int(interior.sum())*px**2, condensate_count_2d=int(spot_labels.max()),
+                   condensate_area_fraction=ratio(dense.sum(), interior.sum()),
+                   fam_background=fbg, cy5_background=cbg, fam_dilute_mean=fdil, fam_dense_mean=fdense,
+                   fam_dense_minus_dilute=fdense-fdil,
+                   fam_dense_dilute_ratio_bgcorrected=ratio(fdense-fbg, fdil-fbg),
+                   fam_p99_p50_ratio_bgcorrected=ratio(p99-fbg, p50-fbg),
+                   cy5_whole_mean=mean_or_nan(c[roi]), cy5_whole_sum=float(c[roi].sum(dtype=np.float64)),
+                   cy5_whole_mean_bgcorrected=mean_or_nan(c[roi])-cbg,
+                   cy5_whole_sum_bgcorrected=float(c[roi].sum(dtype=np.float64))-cbg*int(roi.sum()),
+                   cy5_interior_mean=mean_or_nan(c[interior]), cy5_dense_mean=cdense, cy5_dilute_mean=cdil,
+                   fam_saturated_fraction=sat_f, cy5_saturated_fraction=sat_c,
+                   detection_threshold=threshold, qc=';'.join(flags))
+        rows.append(row)
+        for s in measure.regionprops(spot_labels):
+            m = spot_labels == s.label
+            sf = mean_or_nan(f[m])
+            diameter = s.equivalent_diameter_area * px
+            spots.append(dict(droplet_id=int(r.label), condensate_id=int(s.label),
+                              centroid_y_px=s.centroid[0]+y0, centroid_x_px=s.centroid[1]+x0,
+                              apparent_area_um2=s.area*px**2, apparent_diameter_um=diameter,
+                              fam_mean=sf, cy5_mean=mean_or_nan(c[m]),
+                              fam_dilute_mean=fdil, fam_excess=sf-fdil,
+                              fam_dense_dilute_ratio_bgcorrected=ratio(sf-fbg, fdil-fbg),
+                              qc='small_apparent_size' if diameter < cfg.apparent_size_warning_um else ''))
+        spot_image[sl][dense] = spot_labels[dense]  # ID is local to each parent ROI
+    return rows, spots, spot_image
+
+
+class CSVWriter:
+    def __init__(self, path, fields):
+        self.file = open(path, 'w', newline='')
+        self.writer = csv.DictWriter(self.file, fieldnames=fields)
+        self.writer.writeheader()
+        self.file.flush()
+
+    def write(self, rows):
+        self.writer.writerows(rows)
+        self.file.flush()
+
+    def close(self):
+        self.file.close()
+
+
+def save_overlay(fam, cy5, labels, spots, path, title):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import gc
+    # Bound plotting memory independently of camera resolution. Measurements
+    # and saved masks remain full resolution; max pooling preserves small spots.
+    d = max(1, int(np.ceil(max(fam.shape)/1200)))
+    droplet_edges = ndi.maximum_filter(segmentation.find_boundaries(labels), size=d)[::d, ::d]
+    spot_edges = ndi.maximum_filter(segmentation.find_boundaries(spots), size=d)[::d, ::d]
+    fig, axes = plt.subplots(1, 2, figsize=(14, 7))
+    for ax, img, name in zip(axes, (fam, cy5), ('FAM', 'Cy5')):
+        lo, hi = np.percentile(img, (1, 99.8))
+        ax.imshow(img[::d, ::d], cmap='gray', vmin=lo, vmax=hi)
+        if labels.any():
+            ax.contour(droplet_edges, levels=[0.5], colors=['cyan'], linewidths=0.5)
+        if name == 'FAM' and spots.any():
+            ax.contour(spot_edges, levels=[0.5], colors=['red'], linewidths=0.5)
+        for r in measure.regionprops(labels):
+            ax.text(r.centroid[1]/d, r.centroid[0]/d, str(r.label), color='yellow', fontsize=6)
+        ax.set_title(name)
+        ax.axis('off')
+    fig.suptitle(title + '\nCyan: droplet ROI; red: FAM puncta; display contrast only')
+    fig.tight_layout()
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+    del fig, axes
+    gc.collect()
+
+
+def read_plane(f, index):
+    a = f.read_frame(index)
+    n = len(f.metadata.channels)
+    expected = (n, f.sizes['Y'], f.sizes['X'])
+    if n == 1 and a.shape == expected[1:]:
+        a = a[None]
+    if a.shape != expected:
+        raise ValueError(f'Unsupported frame shape {a.shape}; expected CYX={expected}')
+    return a
+
+
+def inspect_nd2(path):
+    import nd2
+    with nd2.ND2File(path) as f:
+        return dict(sizes=dict(f.sizes), channels=[c.channel.name for c in f.metadata.channels],
+                    voxel_um=dict(zip(('x', 'y', 'z'), f.voxel_size())), dtype=str(f.dtype),
+                    frames=f.attributes.sequenceCount)
+
+
+def run(path, output_root, cfg=None):
+    """Stream one CYX acquisition frame at a time; output into a unique directory."""
+    import nd2
+    cfg = cfg or Config()
+    cfg.validate()
+    path, output_root = Path(path), Path(output_root)
+    out = output_root / (path.stem.replace(' ', '_') + '_' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:8])
+    out.mkdir(parents=True, exist_ok=False)
+    (out / 'overlays').mkdir()
+    (out / 'masks').mkdir()
+    metadata = inspect_nd2(path)
+    manifest = dict(input_name=path.name, input_size_bytes=path.stat().st_size, config=asdict(cfg),
+                    analysis_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                    metadata=metadata, status='running', measurement_mode='independent_2d_planes',
+                    versions={p: importlib.metadata.version(p) for p in ('nd2', 'numpy', 'scipy', 'scikit-image')})
+    manifest_path = out / 'run.json'
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    writers = []
+    try:
+        with nd2.ND2File(path) as f:
+            names = metadata['channels']
+            fam_i = resolve_channel(names, cfg.fam_channel, 'fam')
+            cy5_i = resolve_channel(names, cfg.cy5_channel, 'cy5')
+            bf_i = resolve_channel(names, cfg.bf_channel, 'bf', optional=True)
+            if fam_i == cy5_i or bf_i in (fam_i, cy5_i):
+                raise ValueError('FAM, Cy5 and BF must be distinct channels')
+            source = ('bf' if bf_i is not None else 'fam') if cfg.boundary_source == 'auto' else cfg.boundary_source
+            if source == 'bf' and bf_i is None:
+                raise ValueError('BF requested but no BF channel found')
+            boundary_i = bf_i if source == 'bf' else fam_i
+            px = cfg.pixel_size_um or metadata['voxel_um']['x']
+            if not np.isfinite(px) or px <= 0:
+                raise ValueError('Missing spatial calibration; set pixel_size_um')
+            if cfg.pixel_size_um is None and not np.isclose(px, metadata['voxel_um']['y']):
+                raise ValueError('Anisotropic XY pixels are not supported')
+            mapping = frame_map(f.loop_indices)
+            available_p = sorted({p for p, z, t in mapping})
+            available_z = sorted({z for p, z, t in mapping})
+            ps = available_p if cfg.positions is None else cfg.positions
+            zs = available_z if cfg.z_indices is None else cfg.z_indices
+            if not ps or not zs or set(ps)-set(available_p) or set(zs)-set(available_z):
+                raise ValueError('Requested position/Z indices do not exist')
+            manifest.update(channels=dict(fam=fam_i, cy5=cy5_i, bf=bf_i), boundary_source=source,
+                            pixel_size_um=px, positions=ps, z_indices=zs,
+                            time_note='Per-channel ND2 metadata times; equal timestamps may not resolve sequential channel delays.')
+            manifest_path.write_text(json.dumps(manifest, indent=2))
+            # Derive measurement schema without keeping any image sequence in memory.
+            dummy = np.ones((20, 20), np.uint16)
+            dr, ds, _ = quantify(dummy, dummy, dummy.astype(np.int32), px, cfg)
+            spot_fields = ['droplet_id', 'condensate_id', 'centroid_y_px', 'centroid_x_px',
+                           'apparent_area_um2', 'apparent_diameter_um', 'fam_mean', 'cy5_mean',
+                           'fam_dilute_mean', 'fam_excess', 'fam_dense_dilute_ratio_bgcorrected', 'qc']
+            context_fields = ['position', 'z_index', 'time_index', 'frame_index', 'fam_time_s', 'cy5_time_s', 'bf_time_s',
+                              'channel_delta_s', 'stage_z_um', 'shift_y_px', 'shift_x_px', 'frame_qc']
+            droplets = CSVWriter(out/'droplets.csv', context_fields + list(dr[0]))
+            objects = CSVWriter(out/'condensates.csv', context_fields + spot_fields)
+            frames = CSVWriter(out/'frames.csv', context_fields + ['droplet_count', 'status'])
+            writers.extend([droplets, objects, frames])
+            bits = f.attributes.bitsPerComponentSignificant
+            saturation = (2**bits-1) if np.issubdtype(f.dtype, np.integer) else np.inf
+            for p in ps:
+                for z in zs:
+                    ts = sorted(t for pp, zz, t in mapping if pp == p and zz == z)
+                    if cfg.max_timepoints:
+                        ts = ts[:cfg.max_timepoints]
+                    if not ts:
+                        continue
+                    reference = None
+                    labels = None
+                    for ti, t in enumerate(ts):
+                        fi = mapping[p, z, t]
+                        frame = read_plane(f, fi)
+                        fam, cy5, boundary = frame[fam_i], frame[cy5_i], frame[boundary_i]
+                        md = f.frame_metadata(fi).channels
+                        tf = float(md[fam_i].time.relativeTimeMs)/1000
+                        tc = float(md[cy5_i].time.relativeTimeMs)/1000
+                        if ti == 0:
+                            labels = detect_droplets(boundary, px, cfg, source)
+                            reference = small_image(boundary, cfg.boundary_downsample)
+                            np.savez_compressed(out/'masks'/f'p{p:03d}_z{z:03d}_reference.npz', labels=labels)
+                            current, shift, flag = labels, (0., 0.), ''
+                        else:
+                            current, shift, flag = register_labels(reference, boundary, labels, px, cfg)
+                        context = dict(position=p, z_index=z, time_index=t, frame_index=fi,
+                                       fam_time_s=tf, cy5_time_s=tc, channel_delta_s=tc-tf,
+                                       bf_time_s=float(md[bf_i].time.relativeTimeMs)/1000 if bf_i is not None else np.nan,
+                                       stage_z_um=md[fam_i].position.stagePositionUm.z,
+                                       shift_y_px=shift[0], shift_x_px=shift[1], frame_qc=flag)
+                        if current is None:
+                            frames.write([{**context, 'droplet_count': 0, 'status': 'registration_failed_no_measurements'}])
+                            continue
+                        rows, spot_rows, spot_img = quantify(fam, cy5, current, px, cfg, saturation)
+                        droplets.write([{**context, **r} for r in rows])
+                        objects.write([{**context, **r} for r in spot_rows])
+                        frames.write([{**context, 'droplet_count': len(rows),
+                                       'status': 'ok' if rows else 'no_droplets'}])
+                        if ti % cfg.overlay_every == 0:
+                            save_overlay(fam, cy5, current, spot_img,
+                                         out/'overlays'/f'p{p:03d}_z{z:03d}_t{t:05d}.png', f'P={p}, Z={z}, T={t}')
+                            np.savez_compressed(out/'masks'/f'p{p:03d}_z{z:03d}_t{t:05d}_spots.npz',
+                                                droplet_labels=current, condensate_labels=spot_img)
+                        print(f'P{p} Z{z} T{t}: {len(rows)} droplets, {len(spot_rows)} candidate condensates', flush=True)
+                        del frame, fam, cy5, boundary, current, spot_img
+            manifest['status'] = 'complete'
+    except Exception as exc:
+        manifest.update(status='failed', error=str(exc))
+        raise
+    finally:
+        for w in writers:
+            w.close()
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('input', type=Path)
+    parser.add_argument('--output', type=Path, default=Path('droplet_results'))
+    parser.add_argument('--config', type=Path)
+    parser.add_argument('--inspect', action='store_true')
+    args = parser.parse_args()
+    if args.inspect:
+        print(json.dumps(inspect_nd2(args.input), indent=2))
+        return
+    cfg = Config(**json.loads(args.config.read_text())) if args.config else Config()
+    print(run(args.input, args.output, cfg))
+
+
+if __name__ == '__main__':
+    main()

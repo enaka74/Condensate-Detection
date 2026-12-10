@@ -1,0 +1,7 @@
+# Separate environment from the original legacy scripts; Python >= 3.11.
+nd2==0.12.1
+numpy>=1.26,<3
+scipy>=1.11,<2
+scikit-image==0.26.0
+matplotlib>=3.8,<4
+pandas>=2.0,<4
