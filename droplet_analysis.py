@@ -17,8 +17,8 @@ import uuid
 
 import numpy as np
 from scipy import ndimage as ndi
+from scipy.optimize import least_squares
 from skimage import feature, filters, measure, morphology, segmentation, transform
-from skimage.registration import phase_cross_correlation
 
 
 @dataclass
@@ -48,8 +48,8 @@ class Config:
     spot_peak_distance_um: float = 0.6
     dilute_guard_um: float = 0.5
     apparent_size_warning_um: float = 0.8  # heuristic QC, NOT optical calibration
-    registration: bool = True
-    max_shift_um: float = 3.0
+    registration: bool = False  # Legacy option; True is rejected for fixed masks.
+    max_shift_um: float = 3.0  # Accepted for old config files; no longer used.
     overlay_every: int = 10
     min_background_pixels: int = 100
 
@@ -57,7 +57,7 @@ class Config:
         positive = ('droplet_min_diameter_um', 'droplet_max_diameter_um',
                     'droplet_threshold_sigma', 'background_ring_um',
                     'spot_smooth_um', 'spot_background_um', 'spot_threshold_sigma',
-                    'spot_max_diameter_um', 'spot_peak_distance_um', 'max_shift_um')
+                    'spot_max_diameter_um', 'spot_peak_distance_um')
         for name in positive:
             if getattr(self, name) <= 0:
                 raise ValueError(f'{name} must be positive')
@@ -76,6 +76,8 @@ class Config:
             raise ValueError('droplet_boundary_fraction must be between 0 and 1')
         if self.droplet_min_diameter_um >= self.droplet_max_diameter_um:
             raise ValueError('Droplet minimum diameter must be less than maximum')
+        if self.registration:
+            raise ValueError('Circular masks are fixed at all times. Set registration=false in older configs.')
 
 
 def robust_sigma(x):
@@ -177,19 +179,144 @@ def detect_droplets(img, px, cfg, source='fam'):
                             anti_aliasing=False).astype(np.int32)
 
 
-def register_labels(reference_small, current, labels, px, cfg):
-    """Translate reference ROIs, never interpolate fluorescence data."""
-    if not cfg.registration:
-        return labels, (0., 0.), 'registration_disabled'
-    d = cfg.boundary_downsample
-    current_small = small_image(current, d)
-    shift, _, _ = phase_cross_correlation(reference_small, current_small,
-                                          upsample_factor=5, normalization=None)
-    motion = -shift * d
-    if not np.all(np.isfinite(motion)) or np.linalg.norm(motion) * px > cfg.max_shift_um:
-        return None, tuple(motion), 'registration_failed'
-    moved = ndi.shift(labels, motion, order=0, mode='constant', cval=0, prefilter=False)
-    return moved, tuple(motion), ''
+@dataclass
+class Circle:
+    droplet_id: int
+    center_y_px: float
+    center_x_px: float
+    fitted_radius_px: float
+    fit_rmse_px: float = np.nan
+    radius_scale: float = 1.0
+    overlap_group: int = 0
+    excluded: bool = False
+    exclusion_reason: str = ''
+    unresolved_partner_ids: str = ''
+
+    @property
+    def radius_px(self):
+        return self.fitted_radius_px * self.radius_scale
+
+
+def fit_circles(labels, max_radius_px):
+    """Geometric least squares of the longest detected exterior contour.
+
+    Equal arc-length samples prevent diagonal/pixel staircase weighting bias.
+    Contour points on the image edge are not physical droplet boundaries and
+    are omitted. Failed/degenerate fits are retained in the audit CSV.
+    """
+    circles = []
+    for region in measure.regionprops(labels):
+        y0, x0, _, _ = region.bbox
+        contours = measure.find_contours(np.pad(region.image, 1).astype(float), .5)
+        if not contours:
+            circles.append(Circle(int(region.label), *region.centroid, np.nan,
+                                  excluded=True, exclusion_reason='circle_fit_failed'))
+            continue
+        contour = max(contours, key=len) - 1 + (y0, x0)
+        # Resample the full contour before dropping any artificial image edge.
+        cumulative = np.r_[0., np.cumsum(np.linalg.norm(np.diff(contour, axis=0), axis=1))]
+        n = min(2048, max(16, int(np.ceil(cumulative[-1]))))
+        lengths = np.linspace(0, cumulative[-1], n, endpoint=False)
+        points = np.column_stack([np.interp(lengths, cumulative, contour[:, k]) for k in range(2)])
+        physical = ((points[:, 0] > -.49) & (points[:, 0] < labels.shape[0]-.51)
+                    & (points[:, 1] > -.49) & (points[:, 1] < labels.shape[1]-.51))
+        points = points[physical]
+        circle = Circle(int(region.label), *region.centroid, np.nan)
+        if len(points) < 8 or np.linalg.matrix_rank(points - points.mean(axis=0)) < 2:
+            circle.excluded, circle.exclusion_reason = True, 'insufficient_circle_boundary'
+            circles.append(circle)
+            continue
+        initial_center = np.array(region.centroid)
+        initial_radius = np.mean(np.linalg.norm(points - initial_center, axis=1))
+        if initial_radius <= .5:
+            circle.excluded, circle.exclusion_reason = True, 'insufficient_circle_boundary'
+            circles.append(circle)
+            continue
+        def residual(params):
+            return np.linalg.norm(points - params[:2], axis=1) - params[2]
+        fit = least_squares(residual, [*initial_center, initial_radius],
+                            bounds=([-np.inf, -np.inf, .5], [np.inf, np.inf, np.inf]),
+                            max_nfev=300)
+        circle.center_y_px, circle.center_x_px, circle.fitted_radius_px = map(float, fit.x)
+        circle.fit_rmse_px = float(np.sqrt(np.mean(fit.fun**2)))
+        if not fit.success or not np.all(np.isfinite(fit.x)) or circle.fitted_radius_px > max_radius_px:
+            circle.excluded, circle.exclusion_reason = True, 'circle_fit_failed_or_out_of_range'
+        circles.append(circle)
+    return circles
+
+
+def resolve_circle_overlaps(circles):
+    """Largest common scale per overlap component, with a 0.90 radius floor.
+
+    An impossible pair excludes BOTH members first. Recompute components on
+    survivors; a neighbor is not excluded merely for sharing that component.
+    Exact tangency is allowed. All decisions use original fitted circles.
+    """
+    valid = [c for c in circles if not c.excluded]
+    if any(not np.all(np.isfinite([c.center_y_px, c.center_x_px, c.fitted_radius_px]))
+           or c.fitted_radius_px <= 0 for c in valid):
+        raise ValueError('Circle centers and radii must be finite, with positive radii')
+    if len({c.droplet_id for c in circles}) != len(circles):
+        raise ValueError('Circle IDs must be unique')
+    pairs, impossible = [], {}
+    for i, a in enumerate(valid):
+        for b in valid[i+1:]:
+            distance = np.hypot(a.center_y_px-b.center_y_px, a.center_x_px-b.center_x_px)
+            scale = float(distance/(a.fitted_radius_px+b.fitted_radius_px))
+            if scale < 1.0:
+                pairs.append((a, b, scale))
+                if scale < .9 and not np.isclose(scale, .9, rtol=0, atol=1e-12):
+                    impossible.setdefault(a.droplet_id, []).append(b.droplet_id)
+                    impossible.setdefault(b.droplet_id, []).append(a.droplet_id)
+    for c in valid:
+        c.radius_scale, c.overlap_group = 1.0, 0
+        if c.droplet_id in impossible:
+            c.excluded, c.exclusion_reason = True, 'overlap_exceeds_10pct'
+            c.unresolved_partner_ids = ';'.join(map(str, sorted(impossible[c.droplet_id])))
+            c.radius_scale = np.nan  # rejected: no final measurement radius
+    survivors = {c.droplet_id: c for c in valid if not c.excluded}
+    adjacency = {i: set() for i in survivors}
+    pairs = [(a, b, s) for a, b, s in pairs if not a.excluded and not b.excluded]
+    for a, b, _ in pairs:
+        adjacency[a.droplet_id].add(b.droplet_id)
+        adjacency[b.droplet_id].add(a.droplet_id)
+    visited = set()
+    for root in sorted(survivors):
+        if root in visited:
+            continue
+        component, pending = set(), [root]
+        while pending:
+            i = pending.pop()
+            if i in component:
+                continue
+            component.add(i)
+            pending.extend(adjacency[i] - component)
+        visited |= component
+        scale = max(.9, min([1.] + [s for a, b, s in pairs if a.droplet_id in component]))
+        for i in component:
+            survivors[i].radius_scale = scale
+            survivors[i].overlap_group = min(component)
+    return circles
+
+
+def rasterize_circles(circles, shape):
+    """Pixel centers strictly inside analytic disks; tangent pixels are excluded."""
+    labels = np.zeros(shape, dtype=np.int32)
+    for c in circles:
+        if c.excluded:
+            continue
+        cy, cx, r = c.center_y_px, c.center_x_px, c.radius_px
+        y0, x0 = max(0, int(np.floor(cy-r))), max(0, int(np.floor(cx-r)))
+        y1, x1 = min(shape[0], int(np.ceil(cy+r))+1), min(shape[1], int(np.ceil(cx+r))+1)
+        if y1 <= y0 or x1 <= x0:
+            continue
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        disk = (yy-cy)**2 + (xx-cx)**2 < r*r*(1-1e-12)
+        target = labels[y0:y1, x0:x1]
+        if np.any(target[disk]):
+            raise RuntimeError('Circle overlap remains; refusing to overwrite masks')
+        target[disk] = c.droplet_id
+    return labels
 
 
 def detect_spots(fam, interior, px, cfg):
@@ -234,7 +361,7 @@ def ratio(a, b):
     return float(a / b) if np.isfinite(a) and np.isfinite(b) and b > 0 else np.nan
 
 
-def quantify(fam, cy5, labels, px, cfg, saturation=65535):
+def quantify(fam, cy5, labels, px, cfg, saturation=65535, background_exclusion=None):
     rows, spots = [], []
     spot_image = np.zeros(labels.shape, dtype=np.int32)
     ring_px = max(1, int(np.ceil(cfg.background_ring_um / px)))
@@ -248,6 +375,8 @@ def quantify(fam, cy5, labels, px, cfg, saturation=65535):
         f, c = fam[sl].astype(np.float32), cy5[sl].astype(np.float32)
         interior = ndi.distance_transform_edt(np.pad(roi, 1))[1:-1, 1:-1] > cfg.edge_exclusion_um / px
         ring = (ndi.distance_transform_edt(~roi) <= ring_px) & (labels[sl] == 0)
+        if background_exclusion is not None:
+            ring &= ~background_exclusion[sl]
         flags = []
         if r.bbox[0] == 0 or r.bbox[1] == 0 or r.bbox[2] == labels.shape[0] or r.bbox[3] == labels.shape[1]:
             flags.append('edge_droplet')
@@ -360,6 +489,39 @@ def read_plane(f, index):
     return a
 
 
+def save_circle_qc(img, detected, circles, path):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Circle as CirclePatch
+    import gc
+    d = max(1, int(np.ceil(max(img.shape)/1200)))
+    fig, ax = plt.subplots(figsize=(9, 9))
+    lo, hi = np.percentile(img, (1, 99.8))
+    ax.imshow(img[::d, ::d], cmap='gray', vmin=lo, vmax=hi)
+    edges = ndi.maximum_filter(segmentation.find_boundaries(detected), size=d)[::d, ::d]
+    if edges.any():
+        ax.contour(edges, levels=[.5], colors=['cyan'], linewidths=.3)
+    for c in circles:
+        if not np.isfinite(c.fitted_radius_px):
+            continue
+        center = (c.center_x_px/d, c.center_y_px/d)
+        ax.add_patch(CirclePatch(center, c.fitted_radius_px/d, fill=False,
+                                color='red' if c.excluded else 'yellow', linestyle='--', lw=.7))
+        if not c.excluded:
+            ax.add_patch(CirclePatch(center, c.radius_px/d, fill=False, color='lime', lw=.8))
+        ax.text(*center, str(c.droplet_id), color='red' if c.excluded else 'lime', fontsize=6, clip_on=True)
+    ax.set_title('Cyan: detected outline; yellow dashed: fitted circle\nGreen: fixed mask; red dashed: excluded')
+    ax.set_xlim(0, img.shape[1]/d)
+    ax.set_ylim(img.shape[0]/d, 0)
+    ax.axis('off')
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    del fig, ax
+    gc.collect()
+
+
 def inspect_nd2(path):
     import nd2
     with nd2.ND2File(path) as f:
@@ -378,10 +540,12 @@ def run(path, output_root, cfg=None):
     out.mkdir(parents=True, exist_ok=False)
     (out / 'overlays').mkdir()
     (out / 'masks').mkdir()
+    (out / 'circle_qc').mkdir()
     metadata = inspect_nd2(path)
     manifest = dict(input_name=path.name, input_size_bytes=path.stat().st_size, config=asdict(cfg),
                     analysis_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                     metadata=metadata, status='running', measurement_mode='independent_2d_planes',
+                    mask_mode='fixed_fitted_circles', overlap_max_radius_shrink=0.10,
                     versions={p: importlib.metadata.version(p) for p in ('nd2', 'numpy', 'scipy', 'scikit-image')})
     manifest_path = out / 'run.json'
     manifest_path.write_text(json.dumps(manifest, indent=2))
@@ -422,10 +586,14 @@ def run(path, output_root, cfg=None):
                            'fam_dilute_mean', 'fam_excess', 'fam_dense_dilute_ratio_bgcorrected', 'qc']
             context_fields = ['position', 'z_index', 'time_index', 'frame_index', 'fam_time_s', 'cy5_time_s', 'bf_time_s',
                               'channel_delta_s', 'stage_z_um', 'shift_y_px', 'shift_x_px', 'frame_qc']
-            droplets = CSVWriter(out/'droplets.csv', context_fields + list(dr[0]))
+            geometry_fields = ['circle_center_y_px', 'circle_center_x_px', 'circle_fitted_radius_um',
+                               'circle_radius_um', 'circle_radius_scale']
+            droplets = CSVWriter(out/'droplets.csv', context_fields + list(dr[0]) + geometry_fields)
             objects = CSVWriter(out/'condensates.csv', context_fields + spot_fields)
             frames = CSVWriter(out/'frames.csv', context_fields + ['droplet_count', 'status'])
-            writers.extend([droplets, objects, frames])
+            circle_fields = ['position', 'z_index', 'reference_time_index'] + list(asdict(Circle(1, 0, 0, 1))) + ['final_radius_px', 'final_radius_um']
+            circle_audit = CSVWriter(out/'circles.csv', circle_fields)
+            writers.extend([droplets, objects, frames, circle_audit])
             bits = f.attributes.bitsPerComponentSignificant
             saturation = (2**bits-1) if np.issubdtype(f.dtype, np.integer) else np.inf
             for p in ps:
@@ -435,7 +603,6 @@ def run(path, output_root, cfg=None):
                         ts = ts[:cfg.max_timepoints]
                     if not ts:
                         continue
-                    reference = None
                     labels = None
                     for ti, t in enumerate(ts):
                         fi = mapping[p, z, t]
@@ -445,22 +612,31 @@ def run(path, output_root, cfg=None):
                         tf = float(md[fam_i].time.relativeTimeMs)/1000
                         tc = float(md[cy5_i].time.relativeTimeMs)/1000
                         if ti == 0:
-                            labels = detect_droplets(boundary, px, cfg, source)
-                            reference = small_image(boundary, cfg.boundary_downsample)
-                            np.savez_compressed(out/'masks'/f'p{p:03d}_z{z:03d}_reference.npz', labels=labels)
-                            current, shift, flag = labels, (0., 0.), ''
-                        else:
-                            current, shift, flag = register_labels(reference, boundary, labels, px, cfg)
+                            detected = detect_droplets(boundary, px, cfg, source)
+                            circles = resolve_circle_overlaps(fit_circles(detected, cfg.droplet_max_diameter_um/px/2))
+                            labels = rasterize_circles(circles, detected.shape)
+                            # Excluded droplets and the water annulus removed by shrinking
+                            # must not contaminate the external oil-background estimate.
+                            background_exclusion = detected > 0
+                            geometry = {c.droplet_id: dict(circle_center_y_px=c.center_y_px,
+                                        circle_center_x_px=c.center_x_px, circle_fitted_radius_um=c.fitted_radius_px*px,
+                                        circle_radius_um=c.radius_px*px, circle_radius_scale=c.radius_scale)
+                                        for c in circles if not c.excluded}
+                            circle_audit.write([dict(position=p, z_index=z, reference_time_index=t,
+                                               **asdict(c), final_radius_px=c.radius_px if not c.excluded else np.nan,
+                                               final_radius_um=c.radius_px*px if not c.excluded else np.nan) for c in circles])
+                            np.savez_compressed(out/'masks'/f'p{p:03d}_z{z:03d}_reference.npz',
+                                                labels=labels, detected_labels=detected)
+                            save_circle_qc(boundary, detected, circles, out/'circle_qc'/f'p{p:03d}_z{z:03d}.png')
+                            del detected
+                        current, shift, flag = labels, (0., 0.), 'fixed_circle_mask'
                         context = dict(position=p, z_index=z, time_index=t, frame_index=fi,
                                        fam_time_s=tf, cy5_time_s=tc, channel_delta_s=tc-tf,
                                        bf_time_s=float(md[bf_i].time.relativeTimeMs)/1000 if bf_i is not None else np.nan,
                                        stage_z_um=md[fam_i].position.stagePositionUm.z,
                                        shift_y_px=shift[0], shift_x_px=shift[1], frame_qc=flag)
-                        if current is None:
-                            frames.write([{**context, 'droplet_count': 0, 'status': 'registration_failed_no_measurements'}])
-                            continue
-                        rows, spot_rows, spot_img = quantify(fam, cy5, current, px, cfg, saturation)
-                        droplets.write([{**context, **r} for r in rows])
+                        rows, spot_rows, spot_img = quantify(fam, cy5, current, px, cfg, saturation, background_exclusion)
+                        droplets.write([{**context, **r, **geometry[r['droplet_id']]} for r in rows])
                         objects.write([{**context, **r} for r in spot_rows])
                         frames.write([{**context, 'droplet_count': len(rows),
                                        'status': 'ok' if rows else 'no_droplets'}])

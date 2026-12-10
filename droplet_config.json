@@ -24,7 +24,7 @@
   "spot_peak_distance_um": 0.6,
   "dilute_guard_um": 0.5,
   "apparent_size_warning_um": 0.8,
-  "registration": true,
+  "registration": false,
   "max_shift_um": 3.0,
   "overlay_every": 10,
   "min_background_pixels": 100

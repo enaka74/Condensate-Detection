@@ -7,7 +7,8 @@ from scipy import ndimage as ndi
 import pytest
 
 from droplet_analysis import (Config, detect_droplets, frame_map, quantify,
-                              read_plane, register_labels, resolve_channel, run, small_image)
+                              read_plane, resolve_channel, run, Circle, fit_circles,
+                              resolve_circle_overlaps, rasterize_circles)
 
 
 def scene():
@@ -69,19 +70,6 @@ def test_saturation():
     assert 'saturated' in rows[0]['qc']
 
 
-def test_registration_correct_direction_and_rejection():
-    f, _, labels = scene()
-    cfg = Config(boundary_downsample=2, max_shift_um=5)
-    ref = small_image(f, 2)
-    current = ndi.shift(f, (4, -2), order=0)
-    moved, motion, flag = register_labels(ref, current, labels, .5, cfg)
-    assert motion == pytest.approx((4, -2), abs=.5)
-    assert np.array_equal(moved, ndi.shift(labels, (4, -2), order=0))
-    assert flag == ''
-    moved, _, flag = register_labels(ref, ndi.shift(f, (25, 0)), labels, .5, cfg)
-    assert moved is None and flag == 'registration_failed'
-
-
 def test_fam_and_bf_droplet_detection():
     f, _, _ = scene()
     cfg = Config(boundary_downsample=2, droplet_min_diameter_um=15, droplet_max_diameter_um=80)
@@ -124,15 +112,16 @@ def test_streamed_multi_position_z_time(monkeypatch, tmp_path):
         def voxel_size(self): return (.5, .5, 4.)
         def read_frame(self, i):
             reads.append(i)
-            return np.array([fam, cy5+loops[i]['T']*100], dtype=np.uint16)
+            return np.array([ndi.shift(fam, (loops[i]['T']*2, 0)), cy5+loops[i]['T']*100], dtype=np.uint16)
         def frame_metadata(self, i):
             t = loops[i]['T']*120000
             return NS(channels=[NS(time=NS(relativeTimeMs=t+offset), position=NS(stagePositionUm=NS(z=4*loops[i]['Z']))) for offset in (1000, 21000)])
     monkeypatch.setattr(nd2, 'ND2File', FakeND2)
     monkeypatch.setattr('droplet_analysis.save_overlay', lambda *a: None)
+    monkeypatch.setattr('droplet_analysis.save_circle_qc', lambda *a: None)
     path = tmp_path/'fake.nd2'
     path.write_bytes(b'fake')
-    out = run(path, tmp_path/'out', Config(registration=False, droplet_min_diameter_um=15, droplet_max_diameter_um=80))
+    out = run(path, tmp_path/'out', Config(droplet_min_diameter_um=15, droplet_max_diameter_um=80, overlay_every=1))
     assert sorted(reads) == list(range(12))
     rows = list(csv.DictReader(open(out/'droplets.csv')))
     assert len(rows) == 12
@@ -142,3 +131,111 @@ def test_streamed_multi_position_z_time(monkeypatch, tmp_path):
     assert np.diff(means) == pytest.approx([100., 100.])
     assert json.loads((out/'run.json').read_text())['status'] == 'complete'
     assert len(list((out/'masks').glob('*reference*'))) == 4
+
+    for p in range(2):
+        for z in range(2):
+            reference = np.load(out/'masks'/f'p{p:03d}_z{z:03d}_reference.npz')['labels']
+            for t in range(3):
+                mask = np.load(out/'masks'/f'p{p:03d}_z{z:03d}_t{t:05d}_spots.npz')['droplet_labels']
+                assert np.array_equal(mask, reference)  # changed FAM position must NOT move the mask
+    assert all(r['frame_qc'] == 'fixed_circle_mask' for r in rows)
+    assert all(float(r['shift_x_px']) == float(r['shift_y_px']) == 0 for r in rows)
+    assert len(list(csv.DictReader(open(out/'circles.csv')))) == 4
+
+
+def test_circle_fit_recovers_subpixel_geometry():
+    original = Circle(7, 55.3, 61.7, 23.8)
+    mask = rasterize_circles([original], (120, 120))
+    fitted = fit_circles(mask, 60)[0]
+    assert fitted.droplet_id == 7 and not fitted.excluded
+    assert (fitted.center_y_px, fitted.center_x_px, fitted.fitted_radius_px) == pytest.approx((55.3, 61.7, 23.8), abs=.15)
+    assert fitted.fit_rmse_px < .4
+
+
+def test_unequal_radii_shrink_by_same_maximal_factor():
+    circles = [Circle(1, 50, 30, 10), Circle(2, 50, 58.5, 20)]
+    resolve_circle_overlaps(circles)
+    assert [c.radius_scale for c in circles] == pytest.approx([.95, .95])
+    assert sum(c.radius_px for c in circles) == pytest.approx(28.5)
+    assert not any(c.excluded for c in circles)
+    rasterize_circles(circles, (100, 100))  # no pixel is assigned twice
+
+
+def test_exact_ten_percent_and_tangent_pixels_are_allowed():
+    circles = [Circle(1, 20, 20, 10), Circle(2, 20, 38, 10)]
+    resolve_circle_overlaps(circles)
+    assert [c.radius_scale for c in circles] == pytest.approx([.9, .9])
+    assert not any(c.excluded for c in circles)
+    labels = rasterize_circles(circles, (60, 60))
+    assert labels[20, 29] == 0  # tangent point is not inside either open disk
+
+
+def test_nonoverlap_and_initial_tangency_are_unchanged():
+    circles = [Circle(1, 20, 20, 10), Circle(2, 20, 40, 10), Circle(3, 70, 70, 5)]
+    resolve_circle_overlaps(circles)
+    assert all(c.radius_scale == 1 for c in circles)
+    rasterize_circles(circles, (100, 100))
+
+
+def test_impossible_pair_excludes_both_not_only_smaller():
+    circles = [Circle(1, 50, 20, 10), Circle(2, 50, 46, 20), Circle(3, 80, 80, 5)]
+    resolve_circle_overlaps(circles)
+    assert [c.excluded for c in circles] == [True, True, False]
+    assert circles[0].unresolved_partner_ids == '2'
+    assert circles[1].unresolved_partner_ids == '1'
+    labels = rasterize_circles(circles, (100, 100))
+    assert set(np.unique(labels)) == {0, 3}
+
+
+def test_chain_uses_common_maximal_scale_and_is_order_independent():
+    from itertools import permutations
+    originals = [Circle(1, 30, 20, 10), Circle(2, 30, 39, 10), Circle(3, 30, 57.4, 10)]
+    from dataclasses import replace
+    for permutation in permutations(originals):
+        circles = resolve_circle_overlaps([replace(c) for c in permutation])
+        assert all(c.radius_scale == pytest.approx(.92) for c in circles)
+        assert all(c.overlap_group == 1 for c in circles)
+        rasterize_circles(circles, (90, 90))
+
+
+def test_impossible_pair_removed_before_recomputing_survivors():
+    circles = [Circle(1, 30, 20, 10), Circle(2, 30, 37, 10), Circle(3, 30, 56, 10), Circle(4, 30, 75, 10)]
+    resolve_circle_overlaps(circles)
+    assert [c.excluded for c in circles] == [True, True, False, False]
+    assert [c.radius_scale for c in circles[2:]] == pytest.approx([.95, .95])
+    assert all(c.overlap_group == 3 for c in circles[2:])
+
+
+def test_coincident_circles_and_empty_input():
+    circles = resolve_circle_overlaps([Circle(1, 20, 20, 10), Circle(2, 20, 20, 10)])
+    assert all(c.excluded for c in circles)
+    assert not rasterize_circles(circles, (50, 50)).any()
+    assert fit_circles(np.zeros((10, 10), np.int32), 10) == []
+    assert resolve_circle_overlaps([]) == []
+
+
+def test_no_background_from_excluded_water():
+    f, c, labels = scene()
+    exclusion = np.ones(labels.shape, dtype=bool)
+    rows, _, _ = quantify(f, c, labels, .5, Config(), background_exclusion=exclusion)
+    assert np.isnan(rows[0]['cy5_background'])
+    assert 'insufficient_background' in rows[0]['qc']
+
+
+def test_old_registration_configs_cannot_move_fixed_masks():
+    with pytest.raises(ValueError, match='registration=false'):
+        Config(registration=True).validate()
+
+
+def test_single_pixel_fit_is_excluded_without_aborting():
+    labels = np.zeros((9, 9), dtype=np.int32)
+    labels[4, 4] = 1
+    result = fit_circles(labels, 10)
+    assert len(result) == 1 and result[0].excluded
+
+
+def test_circle_fit_does_not_treat_image_edge_as_a_chord():
+    labels = rasterize_circles([Circle(1, 40, 2, 25)], (90, 90))
+    c = fit_circles(labels, 50)[0]
+    assert not c.excluded
+    assert (c.center_y_px, c.center_x_px, c.fitted_radius_px) == pytest.approx((40, 2, 25), abs=.3)

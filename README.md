@@ -4,7 +4,7 @@ Python scripts for detecting condensates (blob-like objects) in fluorescence mic
 
 ## Water-in-oil droplets: FAM condensates + Cy5 time series
 
-A new, separate pipeline handles ND2 time lapse, multiple XY positions and Z planes, reading **one acquisition frame at a time**. It detects water droplets from bright field when available, otherwise FAM; measures FAM puncta and Cy5 in stable per-droplet ROIs; and writes results incrementally to a selected Google Drive folder in Colab.
+A new, separate pipeline handles ND2 time lapse, multiple XY positions and Z planes, reading **one acquisition frame at a time**. It detects water droplets from bright field when available, otherwise FAM; fits circular droplet masks once, shrinks overlapping circles by a common radius factor (at most 10%) or excludes both members of impossible pairs, and measures FAM puncta and Cy5 in exactly the same masks at every timepoint; and writes results incrementally to a selected Google Drive folder in Colab.
 
 - [Open in Colab](https://colab.research.google.com/github/enaka74/Condensate-Detection/blob/feat/droplet-timeseries/notebooks/droplet_analysis_colab.ipynb)
 - [Japanese instructions and measurement definitions](docs/DROPLETS_JA.md)
