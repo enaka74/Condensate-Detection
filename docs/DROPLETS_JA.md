@@ -1,5 +1,7 @@
 # 水滴内のFAM凝縮体とT21–Cy5の解析（初版）
 
+Macで保存済みND2を処理する場合は [ローカル実行手順](LOCAL_MAC_JA.md) を参照してください。最初のXY・先頭10点の逐次解析と水滴別グラフに対応しています。
+
 ## Colabでの実行
 
 `notebooks/droplet_analysis_colab.ipynb` をColabで開き、上から実行してください。
@@ -106,6 +108,9 @@ FAM境界は、縮小・平滑化した画像から大きなスケールの背�
 | condensate_count_2d | 内側の領域で検出した凝縮体候補の数。光学的に区別できない凝縮体は分けられない |
 | fam_dense_minus_dilute | 検出領域内の平均FAM − 同じ水滴の希釈相平均FAM |
 | fam_dense_dilute_ratio_bgcorrected | `(dense − background) / (dilute − background)`。背景は水滴外側リングの中央値。濃度比の直接測定ではない |
+| fam_condensate_signal_fraction | 内部の正値背景補正FAM信号のうち検出凝縮体が占める割合。背景欠測／信号0ならNaN |
+| fam_top5_signal_fraction | 内部の正値背景補正FAM信号のうち明るい上位5%が占める割合。一様なら0.05。負値は0に置換 |
+| condensate_diameter_q25_um / median_um / q75_um | 検出凝縮体の見かけの等価直径の25／50／75パーセンタイル。検出なしはNaN |
 | fam_p99_p50_ratio_bgcorrected | 水滴内側のFAM強度99／50パーセンタイルの背景補正後の比。凝縮体検出マスクに依存しない不均一性指標。凝縮体が1%未満の画素しか占めない場合は感度が下がる |
 | condensate_area_fraction | 検出された凝縮体の断面積の合計／外周を除いた水滴断面積 |
 | cy5_whole_mean / sum | 水滴ROI全体の生の平均／積分強度。bgcorrected版も併記 |

@@ -577,6 +577,26 @@ def ratio(a, b):
     return float(a / b) if np.isfinite(a) and np.isfinite(b) and b > 0 else np.nan
 
 
+def localization_metrics(fam, interior, dense, background):
+    """Fractions of positive background-subtracted signal in the same interior.
+
+    Fractional weighting at the top-5% cutoff makes a uniform image exactly
+    0.05 even for small ROIs. Missing background/zero signal yields NaN.
+    """
+    if not np.isfinite(background) or interior.sum() < 10:
+        return np.nan, np.nan
+    values = np.maximum(fam[interior].astype(np.float64)-background, 0)
+    total = values.sum()
+    if not np.isfinite(total) or total <= 0:
+        return np.nan, np.nan
+    dense_fraction = values[dense[interior]].sum()/total
+    ordered = np.sort(values)[::-1]
+    n = .05*len(ordered)
+    k = int(n)
+    top = ordered[:k].sum() + (n-k)*ordered[k]
+    return float(dense_fraction), float(top/total)
+
+
 def quantify(fam, cy5, labels, px, cfg, saturation=65535, background_exclusion=None):
     rows, spots = [], []
     spot_image = np.zeros(labels.shape, dtype=np.int32)
@@ -619,10 +639,20 @@ def quantify(fam, cy5, labels, px, cfg, saturation=65535, background_exclusion=N
         if sat_f or sat_c:
             flags.append('saturated')
         p50, p99 = np.percentile(f[interior], (50, 99)) if interior.any() else (np.nan, np.nan)
+        dense_fraction, top_fraction = localization_metrics(f, interior, dense, fbg)
+        if not np.isfinite(top_fraction):
+            flags.append('invalid_localization')
+        areas = np.bincount(spot_labels.ravel())[1:].astype(float)*px**2
+        diameters = 2*np.sqrt(areas/np.pi)
+        q25, median, q75 = np.percentile(diameters, (25, 50, 75)) if diameters.size else (np.nan,)*3
         row = dict(droplet_id=int(r.label), centroid_y_px=r.centroid[0], centroid_x_px=r.centroid[1],
                    droplet_area_um2=r.area*px**2, droplet_diameter_um=r.equivalent_diameter_area*px,
                    interior_area_um2=int(interior.sum())*px**2, condensate_count_2d=int(spot_labels.max()),
                    condensate_area_fraction=ratio(dense.sum(), interior.sum()),
+                   fam_condensate_signal_fraction=dense_fraction,
+                   fam_top5_signal_fraction=top_fraction,
+                   condensate_diameter_q25_um=float(q25), condensate_diameter_median_um=float(median),
+                   condensate_diameter_q75_um=float(q75),
                    fam_background=fbg, cy5_background=cbg, fam_dilute_mean=fdil, fam_dense_mean=fdense,
                    fam_dense_minus_dilute=fdense-fdil,
                    fam_dense_dilute_ratio_bgcorrected=ratio(fdense-fbg, fdil-fbg),
