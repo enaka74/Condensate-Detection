@@ -29,5 +29,8 @@
   "registration": false,
   "max_shift_um": 3.0,
   "overlay_every": 10,
-  "min_background_pixels": 100
+  "min_background_pixels": 100,
+  "circle_center_method": "smoothed_peak",
+  "center_peak_smooth_fraction": 0.25,
+  "center_peak_min_smooth_um": 1.0
 }

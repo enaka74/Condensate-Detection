@@ -119,6 +119,7 @@ def test_streamed_multi_position_z_time(monkeypatch, tmp_path):
     monkeypatch.setattr(nd2, 'ND2File', FakeND2)
     monkeypatch.setattr('droplet_analysis.save_overlay', lambda *a: None)
     monkeypatch.setattr('droplet_analysis.save_circle_qc', lambda *a: None)
+    monkeypatch.setattr('droplet_analysis.save_center_qc', lambda *a: None)
     path = tmp_path/'fake.nd2'
     path.write_bytes(b'fake')
     out = run(path, tmp_path/'out', Config(droplet_min_diameter_um=15, droplet_max_diameter_um=80, overlay_every=1))
@@ -248,7 +249,7 @@ def test_cy5_center_is_independent_of_asymmetric_fam_outline():
     cy5 = ((yy-70)**2+(xx-70)**2 < 32**2).astype(np.int32)
     old = fit_circles(fam, 70)[0]
     expected = fit_circles(cy5, 70)[0]
-    new = fit_channel_circles(fam, cy5, 70, .1)[0]
+    new = fit_channel_circles(fam, cy5, 70, .1, cfg=Config(circle_center_method='contour'))[0]
     assert not new.excluded
     assert old.center_x_px > 73
     assert new.center_x_px == expected.center_x_px
@@ -265,7 +266,7 @@ def test_fam_determines_radius_with_cy5_center_held_fixed():
     radii = []
     for radius in (20, 30):
         fam = ((yy-70)**2+(xx-70)**2 < radius**2).astype(np.int32)
-        c = fit_channel_circles(fam, cy5, 70, .1)[0]
+        c = fit_channel_circles(fam, cy5, 70, .1, cfg=Config(circle_center_method='contour'))[0]
         assert not c.excluded
         assert (c.center_y_px, c.center_x_px) == pytest.approx((70, 70), abs=.01)
         assert c.fitted_radius_px == pytest.approx(radius, abs=.2)
@@ -276,7 +277,7 @@ def test_fam_determines_radius_with_cy5_center_held_fixed():
 def test_unmatched_cy5_center_does_not_fall_back_to_fam():
     from droplet_analysis import fit_channel_circles
     _, _, fam = scene()
-    c = fit_channel_circles(fam, np.zeros_like(fam), 100, .1)[0]
+    c = fit_channel_circles(fam, np.zeros_like(fam), 100, .1, cfg=Config(circle_center_method='contour'))[0]
     assert c.excluded and c.exclusion_reason == 'no_unique_cy5_center'
     assert np.isnan(c.center_x_px) and np.isnan(c.center_y_px)
     assert not rasterize_circles([c], fam.shape).any()
@@ -307,3 +308,98 @@ def test_disjoint_regions_never_match_and_center_config_is_validated():
         Config(circle_center_source='FAM').validate()
     with pytest.raises(ValueError):
         Config(center_match_min_iou=0).validate()
+
+
+def peak_scene():
+    yy, xx = np.mgrid[:220, :220]
+    labels = ((yy-110)**2+(xx-110)**2 < 60**2).astype(np.int32)
+    image = 30+1000*np.exp(-((yy-103.7)**2+(xx-117.2)**2)/(2*23**2))
+    return yy, xx, labels, image
+
+
+def test_peak_follows_brightness_summit_not_contour_or_fam():
+    from droplet_analysis import fit_channel_circles
+    yy, xx, cy5_labels, image = peak_scene()
+    cfg = Config(boundary_downsample=2)
+    for fam_radius, fam_x in ((48, 110), (58, 114)):
+        fam = ((yy-110)**2+(xx-fam_x)**2 < fam_radius**2).astype(np.int32)
+        c = fit_channel_circles(fam, cy5_labels, 100, .1, cy5_image=image, px=.5, cfg=cfg)[0]
+        assert not c.excluded
+        assert (c.center_y_px, c.center_x_px) == pytest.approx((103.7, 117.2), abs=.15)
+        assert (c.cy5_contour_center_y_px, c.cy5_contour_center_x_px) == pytest.approx((110, 110), abs=.1)
+        assert c.center_method == 'smoothed_peak'
+        assert c.fitted_radius_px == fit_circles(fam, 100, {1: (c.center_y_px, c.center_x_px)})[0].fitted_radius_px
+    # Move only the Cy5 mound, leaving all segmentation labels identical.
+    moved = 30+1000*np.exp(-((yy-113.7)**2+(xx-107.2)**2)/(2*23**2))
+    c = fit_channel_circles(fam, cy5_labels, 100, .1, cy5_image=moved, px=.5, cfg=cfg)[0]
+    assert (c.center_y_px, c.center_x_px) == pytest.approx((113.7, 107.2), abs=.15)
+
+
+def test_peak_rejects_hot_pixel_in_favor_of_broad_mound():
+    from droplet_analysis import estimate_peak_centers
+    yy, xx, labels, image = peak_scene()
+    image += 100000*np.exp(-((yy-130)**2+(xx-140)**2)/.7)
+    c = estimate_peak_centers(image, labels, .5, Config(boundary_downsample=2))[1]
+    assert not c.failure
+    assert (c.center_y_px, c.center_x_px) == pytest.approx((103.7, 117.2), abs=.6)
+
+
+def test_peak_isolated_from_labeled_bright_neighbor():
+    from droplet_analysis import estimate_peak_centers
+    yy, xx, labels, image = peak_scene()
+    neighbor = (yy-110)**2+(xx-198)**2 < 26**2
+    labels[neighbor] = 2
+    image[neighbor] += 100000
+    c = estimate_peak_centers(image, labels, .5, Config(boundary_downsample=2))[1]
+    assert not c.failure
+    assert (c.center_y_px, c.center_x_px) == pytest.approx((103.7, 117.2), abs=.3)
+
+
+def test_no_peak_signal_is_excluded_without_contour_fallback():
+    from droplet_analysis import fit_channel_circles
+    _, _, labels, image = peak_scene()
+    c = fit_channel_circles(labels, labels, 100, .1, cy5_image=np.full_like(image, 30))[0]
+    assert c.excluded and c.exclusion_reason == 'cy5_peak_no_signal'
+    assert np.isnan(c.center_x_px)
+    with pytest.raises(ValueError, match='cy5_image'):
+        fit_channel_circles(labels, labels, 100, .1)
+
+
+def test_peak_at_image_edge_is_excluded():
+    from droplet_analysis import estimate_peak_centers
+    yy, xx = np.mgrid[:120, :120]
+    labels = ((yy-60)**2+xx**2 < 40**2).astype(np.int32)
+    image = 30+1000*np.exp(-((yy-60)**2+xx**2)/(2*20**2))
+    c = estimate_peak_centers(image, labels, .5, Config(boundary_downsample=2))[1]
+    assert c.failure == 'cy5_peak_on_boundary'
+
+
+def test_flat_top_is_flagged_and_not_arbitrary_first_pixel():
+    from droplet_analysis import estimate_peak_centers
+    _, _, labels, _ = peak_scene()
+    image = np.where(labels, 1000., 30.)
+    cfg = Config(boundary_downsample=1, center_peak_smooth_fraction=.08)
+    c = estimate_peak_centers(image, labels, .5, cfg)[1]
+    assert not c.failure
+    assert 'broad_peak' in c.qc and 'tied_peak' in c.qc
+    assert (c.center_y_px, c.center_x_px) == pytest.approx((110, 110), abs=.1)
+
+
+def test_equal_separated_peaks_are_not_averaged_into_a_valley():
+    from droplet_analysis import estimate_peak_centers
+    yy, xx, labels, _ = peak_scene()
+    image = 30+1000*(np.exp(-((yy-110)**2+(xx-85)**2)/80)+np.exp(-((yy-110)**2+(xx-135)**2)/80))
+    c = estimate_peak_centers(image, labels, .5, Config(boundary_downsample=1, center_peak_smooth_fraction=.1))[1]
+    assert c.failure == 'cy5_peak_ambiguous'
+
+
+def test_peak_parameters_and_shapes_are_validated():
+    from droplet_analysis import estimate_peak_centers
+    for values in ({'circle_center_method': 'centroid'}, {'center_peak_smooth_fraction': 0},
+                   {'center_peak_smooth_fraction': 2}, {'center_peak_smooth_fraction': float('nan')},
+                   {'center_peak_min_smooth_um': -1}, {'center_peak_min_smooth_um': float('nan')}):
+        with pytest.raises(ValueError):
+            Config(**values).validate()
+    with pytest.raises(ValueError, match='matching 2D'):
+        estimate_peak_centers(np.zeros((5, 6)), np.zeros((5, 5)), .5, Config())
+    assert estimate_peak_centers(np.zeros((5, 5)), np.zeros((5, 5), dtype=np.int32), .5, Config()) == {}

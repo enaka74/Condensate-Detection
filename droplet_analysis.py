@@ -28,6 +28,9 @@ class Config:
     bf_channel: str = 'auto'  # 'none' forces FAM boundary detection
     boundary_source: str = 'fam'  # Radius contour: fam / bf / auto
     circle_center_source: str = 'cy5'  # cy5 / boundary (previous method)
+    circle_center_method: str = 'smoothed_peak'  # smoothed_peak / contour
+    center_peak_smooth_fraction: float = 0.25  # Gaussian sigma / Cy5 equivalent radius
+    center_peak_min_smooth_um: float = 1.0
     center_match_min_iou: float = 0.10
     z_indices: list[int] | None = None  # None = every plane, independently
     positions: list[int] | None = None
@@ -59,7 +62,8 @@ class Config:
         positive = ('droplet_min_diameter_um', 'droplet_max_diameter_um',
                     'droplet_threshold_sigma', 'background_ring_um',
                     'spot_smooth_um', 'spot_background_um', 'spot_threshold_sigma',
-                    'spot_max_diameter_um', 'spot_peak_distance_um')
+                    'spot_max_diameter_um', 'spot_peak_distance_um',
+                    'center_peak_min_smooth_um')
         for name in positive:
             if getattr(self, name) <= 0:
                 raise ValueError(f'{name} must be positive')
@@ -76,6 +80,12 @@ class Config:
             raise ValueError('boundary_source must be auto, fam or bf')
         if self.circle_center_source not in ('cy5', 'boundary'):
             raise ValueError('circle_center_source must be cy5 or boundary')
+        if self.circle_center_method not in ('smoothed_peak', 'contour'):
+            raise ValueError('circle_center_method must be smoothed_peak or contour')
+        if not 0 < self.center_peak_smooth_fraction <= 1:
+            raise ValueError('center_peak_smooth_fraction must be in (0, 1]')
+        if not np.isfinite(self.center_peak_min_smooth_um):
+            raise ValueError('center_peak_min_smooth_um must be finite')
         if not 0 < self.center_match_min_iou <= 1:
             raise ValueError('center_match_min_iou must be in (0, 1]')
         if not 0 < self.droplet_boundary_fraction < 1:
@@ -203,6 +213,13 @@ class Circle:
     center_fit_rmse_px: float = np.nan
     boundary_center_y_px: float = np.nan
     boundary_center_x_px: float = np.nan
+    center_method: str = 'contour'
+    cy5_contour_center_y_px: float = np.nan
+    cy5_contour_center_x_px: float = np.nan
+    center_smooth_sigma_px: float = np.nan
+    center_peak_value: float = np.nan
+    center_top_area_fraction: float = np.nan
+    center_qc: str = ''
 
     @property
     def radius_px(self):
@@ -297,25 +314,150 @@ def match_center_regions(boundary_labels, center_labels, min_iou):
     return matches
 
 
-def fit_channel_circles(boundary_labels, cy5_labels, max_radius_px, min_iou):
-    """Independent Cy5 circle centers + fixed-center radius from FAM/BF contour."""
+@dataclass
+class PeakCenter:
+    center_y_px: float = np.nan
+    center_x_px: float = np.nan
+    sigma_px: float = np.nan
+    value: float = np.nan
+    top_area_fraction: float = np.nan
+    qc: str = ''
+    failure: str = ''
+
+
+def cy5_peak_surface(coarse_image, coarse_labels, region, sigma):
+    """Local smoothed brightness, with labeled neighbors replaced by oil baseline.
+
+    The target is NOT multiplied by its segmentation mask. Its measured halo
+    and the surrounding oil remain, avoiding an artificial target-mask edge.
+    Coordinates are on the [::downsample] grid of small_image.
+    """
+    pad = int(np.ceil(4*sigma)) + 2
+    y0, x0, y1, x1 = region.bbox
+    y0, x0 = max(0, y0-pad), max(0, x0-pad)
+    y1, x1 = min(coarse_image.shape[0], y1+pad), min(coarse_image.shape[1], x1+pad)
+    labels = coarse_labels[y0:y1, x0:x1]
+    patch = coarse_image[y0:y1, x0:x1].copy()
+    oil = patch[(labels == 0) & np.isfinite(patch)]
+    baseline = float(np.median(oil)) if oil.size else float(np.nanpercentile(patch, 10))
+    patch[(labels != 0) & (labels != region.label)] = baseline
+    # Remove isolated camera spikes before smoothing the broad droplet profile.
+    patch = ndi.median_filter(patch, size=3, mode='nearest')
+    surface = ndi.gaussian_filter(patch, sigma, mode='nearest')
+    return surface, labels == region.label, (y0, x0), baseline
+
+
+def estimate_peak_centers(cy5, labels, px, cfg):
+    """Find the summit of each independently detected Cy5 brightness mound.
+
+    A local quadratic peak gives subpixel coordinates when its Hessian is
+    negative definite. Exactly tied summits use their pixel centroid and are
+    flagged; broad tops (>=25% of ROI within 1% of peak-to-oil contrast) are
+    flagged too. No signal or a maximum at the ROI/FOV boundary is excluded.
+    This is a brightness maximum, not a guarantee of the geometric center.
+    """
+    if cy5.shape != labels.shape or cy5.ndim != 2:
+        raise ValueError('Cy5 image and center labels must be matching 2D arrays')
+    d = cfg.boundary_downsample
+    # Float64 retains small curvature in broad, nearly uniform droplets.
+    coarse = ndi.gaussian_filter(cy5.astype(np.float64), max(.5, d/2))[::d, ::d]
+    coarse_labels = labels[::d, ::d]
+    results = {int(i): PeakCenter(failure='cy5_peak_region_too_small')
+               for i in np.unique(labels) if i}
+    for region in measure.regionprops(coarse_labels):
+        sigma = max(cfg.center_peak_min_smooth_um/(px*d),
+                    cfg.center_peak_smooth_fraction*np.sqrt(region.area/np.pi))
+        result = PeakCenter(sigma_px=float(sigma*d))
+        results[int(region.label)] = result
+        surface, own, origin, baseline = cy5_peak_surface(coarse, coarse_labels, region, sigma)
+        if not np.all(np.isfinite(surface)):
+            result.failure = 'cy5_peak_nonfinite'
+            continue
+        peak = float(np.max(surface[own]))
+        contrast = peak - baseline
+        if contrast <= max(abs(peak), abs(baseline), 1.)*1e-9:
+            result.failure = 'cy5_peak_no_signal'
+            continue
+        result.value = peak
+        result.top_area_fraction = float(np.mean(surface[own] >= peak-.01*contrast))
+        flags = []
+        if result.top_area_fraction >= .25:
+            flags.append('broad_peak')
+        top = np.argwhere(own & (surface >= peak-contrast*1e-10))
+        point = top.mean(axis=0)
+        if len(top) > 1:
+            flags.append('tied_peak')
+            plateau = own & (surface >= peak-contrast*1e-10)
+            iy, ix = np.rint(point).astype(int)
+            if ndi.label(plateau)[1] != 1 or not plateau[iy, ix]:
+                result.failure, result.qc = 'cy5_peak_ambiguous', ';'.join(flags)
+                continue
+        else:
+            y, x = top[0]
+            if 0 < y < surface.shape[0]-1 and 0 < x < surface.shape[1]-1:
+                sy, sx = np.mgrid[-1:2, -1:2]
+                design = np.column_stack([np.ones(9), sy.ravel(), sx.ravel(),
+                                          .5*sy.ravel()**2, (sy*sx).ravel(), .5*sx.ravel()**2])
+                fit = np.linalg.lstsq(design, surface[y-1:y+2, x-1:x+2].ravel(), rcond=None)[0]
+                hessian = np.array([[fit[3], fit[4]], [fit[4], fit[5]]])
+                if np.all(np.linalg.eigvalsh(hessian) < -contrast*1e-12):
+                    delta = -np.linalg.solve(hessian, fit[1:3])
+                    if np.all(np.abs(delta) <= 1):
+                        point += delta
+                    else:
+                        flags.append('integer_peak')
+                else:
+                    flags.append('integer_peak')
+        iy, ix = np.rint(point).astype(int)
+        # Interior maximum must be surrounded by this droplet in the sampling
+        # grid. Reject truncated maxima; do not fall back to the contour center.
+        interior = ndi.binary_erosion(own, structure=np.ones((3, 3)), border_value=0)
+        if not interior[iy, ix] or not np.all(interior[top[:, 0], top[:, 1]]):
+            result.failure = 'cy5_peak_on_boundary'
+        else:
+            result.center_y_px, result.center_x_px = map(float, (point+origin)*d)
+        result.qc = ';'.join(flags)
+    return results
+
+
+def fit_channel_circles(boundary_labels, cy5_labels, max_radius_px, min_iou,
+                        *, cy5_image=None, px=1., cfg=None):
+    """Independent Cy5 centers + fixed-center radius from FAM/BF contour."""
+    cfg = cfg or Config()
     center_fits = {c.droplet_id: c for c in fit_circles(cy5_labels, max_radius_px)}
+    if cfg.circle_center_method == 'smoothed_peak':
+        if cy5_image is None:
+            raise ValueError('cy5_image is required for smoothed_peak centers')
+        peaks = estimate_peak_centers(cy5_image, cy5_labels, px, cfg)
+        centers = {i: (p.center_y_px, p.center_x_px) for i, p in peaks.items() if not p.failure}
+    else:
+        centers = {i: (c.center_y_px, c.center_x_px) for i, c in center_fits.items() if not c.excluded}
     matches = match_center_regions(boundary_labels, cy5_labels, min_iou)
-    fixed_centers = {i: (center_fits[j].center_y_px, center_fits[j].center_x_px)
-                     for i, (j, _) in matches.items() if not center_fits[j].excluded}
+    fixed_centers = {i: centers[j] for i, (j, _) in matches.items() if j in centers}
     previous = {c.droplet_id: c for c in fit_circles(boundary_labels, max_radius_px)}
     circles = fit_circles(boundary_labels, max_radius_px, fixed_centers)
     for c in circles:
         c.center_source = 'cy5'
+        c.center_method = cfg.circle_center_method
         old = previous[c.droplet_id]
         if not old.excluded:
             c.boundary_center_y_px, c.boundary_center_x_px = old.center_y_px, old.center_x_px
         if c.droplet_id in matches:
             j, score = matches[c.droplet_id]
             c.center_source_label, c.center_match_iou = j, score
-            c.center_fit_rmse_px = center_fits[j].fit_rmse_px
-            if center_fits[j].excluded:
+            if not center_fits[j].excluded:
+                c.cy5_contour_center_y_px = center_fits[j].center_y_px
+                c.cy5_contour_center_x_px = center_fits[j].center_x_px
+            if cfg.circle_center_method == 'smoothed_peak':
+                p = peaks[j]
+                c.center_smooth_sigma_px, c.center_peak_value = p.sigma_px, p.value
+                c.center_top_area_fraction, c.center_qc = p.top_area_fraction, p.qc
+                if p.failure:
+                    c.excluded, c.exclusion_reason = True, p.failure
+            elif center_fits[j].excluded:
                 c.excluded, c.exclusion_reason = True, 'cy5_center_fit_failed'
+            else:
+                c.center_fit_rmse_px = center_fits[j].fit_rmse_px
     return circles
 
 
@@ -596,6 +738,33 @@ def save_circle_qc(img, detected, circles, path):
     gc.collect()
 
 
+def save_center_qc(cy5, circles, path):
+    """Show actual Cy5 brightness and both center methods, before shrinking."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Circle as CirclePatch
+    d = max(1, int(np.ceil(max(cy5.shape)/1200)))
+    fig, ax = plt.subplots(figsize=(9, 9))
+    ax.imshow(cy5[::d, ::d], cmap='gray', vmin=np.percentile(cy5, 1), vmax=np.percentile(cy5, 99.8))
+    for c in circles:
+        if np.isfinite(c.cy5_contour_center_x_px):
+            ax.plot(c.cy5_contour_center_x_px/d, c.cy5_contour_center_y_px/d, '+', color='magenta', ms=5)
+        if not np.all(np.isfinite([c.center_x_px, c.center_y_px, c.fitted_radius_px])):
+            continue
+        x, y = c.center_x_px/d, c.center_y_px/d
+        color = 'red' if c.excluded else ('orange' if c.center_qc else 'lime')
+        ax.plot(x, y, '+', color=color, ms=6)
+        ax.add_patch(CirclePatch((x, y), c.fitted_radius_px/d, fill=False, color=color, lw=.5))
+        ax.text(x, y, str(c.droplet_id), color=color, fontsize=6, clip_on=True)
+    ax.set(xlim=(0, cy5.shape[1]/d), ylim=(cy5.shape[0]/d, 0),
+           title='Cy5: magenta = contour center; green = selected center\nOrange = center QC; red = excluded; circles BEFORE shrinking')
+    ax.axis('off')
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def inspect_nd2(path):
     import nd2
     with nd2.ND2File(path) as f:
@@ -615,6 +784,7 @@ def run(path, output_root, cfg=None):
     (out / 'overlays').mkdir()
     (out / 'masks').mkdir()
     (out / 'circle_qc').mkdir()
+    (out / 'center_qc').mkdir()
     metadata = inspect_nd2(path)
     manifest = dict(input_name=path.name, input_size_bytes=path.stat().st_size, config=asdict(cfg),
                     analysis_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -650,6 +820,7 @@ def run(path, output_root, cfg=None):
                 raise ValueError('Requested position/Z indices do not exist')
             manifest.update(channels=dict(fam=fam_i, cy5=cy5_i, bf=bf_i), boundary_source=source,
                             circle_center_source=cfg.circle_center_source,
+                            circle_center_method=cfg.circle_center_method if cfg.circle_center_source == 'cy5' else 'contour',
                             pixel_size_um=px, positions=ps, z_indices=zs,
                             time_note='Per-channel ND2 metadata times; equal timestamps may not resolve sequential channel delays.')
             manifest_path.write_text(json.dumps(manifest, indent=2))
@@ -662,7 +833,7 @@ def run(path, output_root, cfg=None):
             context_fields = ['position', 'z_index', 'time_index', 'frame_index', 'fam_time_s', 'cy5_time_s', 'bf_time_s',
                               'channel_delta_s', 'stage_z_um', 'shift_y_px', 'shift_x_px', 'frame_qc']
             geometry_fields = ['circle_center_y_px', 'circle_center_x_px', 'circle_fitted_radius_um',
-                               'circle_radius_um', 'circle_radius_scale']
+                               'circle_radius_um', 'circle_radius_scale', 'circle_center_qc']
             droplets = CSVWriter(out/'droplets.csv', context_fields + list(dr[0]) + geometry_fields)
             objects = CSVWriter(out/'condensates.csv', context_fields + spot_fields)
             frames = CSVWriter(out/'frames.csv', context_fields + ['droplet_count', 'status'])
@@ -693,7 +864,8 @@ def run(path, output_root, cfg=None):
                                 # centroid clipped to the potentially biased FAM ROI.
                                 center_labels = detect_droplets(cy5, px, cfg, 'fam')
                                 circles = fit_channel_circles(detected, center_labels,
-                                            cfg.droplet_max_diameter_um/px/2, cfg.center_match_min_iou)
+                                            cfg.droplet_max_diameter_um/px/2, cfg.center_match_min_iou,
+                                            cy5_image=cy5, px=px, cfg=cfg)
                             else:
                                 center_labels = detected
                                 circles = fit_circles(detected, cfg.droplet_max_diameter_um/px/2)
@@ -704,7 +876,8 @@ def run(path, output_root, cfg=None):
                             background_exclusion = (detected > 0) | (center_labels > 0)
                             geometry = {c.droplet_id: dict(circle_center_y_px=c.center_y_px,
                                         circle_center_x_px=c.center_x_px, circle_fitted_radius_um=c.fitted_radius_px*px,
-                                        circle_radius_um=c.radius_px*px, circle_radius_scale=c.radius_scale)
+                                        circle_radius_um=c.radius_px*px, circle_radius_scale=c.radius_scale,
+                                        circle_center_qc=c.center_qc)
                                         for c in circles if not c.excluded}
                             circle_audit.write([dict(position=p, z_index=z, reference_time_index=t,
                                                **asdict(c), final_radius_px=c.radius_px if not c.excluded else np.nan,
@@ -712,6 +885,7 @@ def run(path, output_root, cfg=None):
                             np.savez_compressed(out/'masks'/f'p{p:03d}_z{z:03d}_reference.npz',
                                                 labels=labels, detected_labels=detected, center_labels=center_labels)
                             save_circle_qc(boundary, detected, circles, out/'circle_qc'/f'p{p:03d}_z{z:03d}.png')
+                            save_center_qc(cy5, circles, out/'center_qc'/f'p{p:03d}_z{z:03d}.png')
                             del detected, center_labels
                         current, shift, flag = labels, (0., 0.), 'fixed_circle_mask'
                         context = dict(position=p, z_index=z, time_index=t, frame_index=fi,
