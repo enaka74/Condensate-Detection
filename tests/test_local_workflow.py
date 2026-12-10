@@ -97,3 +97,45 @@ def test_selected_ten_frames_release_images_and_produce_plots(monkeypatch,tmp_pa
     import os, shutil
     if os.environ.get('LOCAL_WORKFLOW_TEST_OUTPUT'):
         shutil.copytree(out,Path(os.environ['LOCAL_WORKFLOW_TEST_OUTPUT'])/'synthetic_test',dirs_exist_ok=True)
+
+
+def test_plot_continues_past_droplet_with_only_missing_measurements(tmp_path):
+    """SQLite returns object/None for a per-droplet column containing only NULL.
+
+    Keep a detected droplet before AND after the empty one, matching a crash
+    partway through a report rather than an entirely empty experiment.
+    """
+    import pandas as pd
+    (tmp_path/'run.json').write_text(json.dumps(dict(status='complete',config={'spot_max_diameter_um':8})))
+    rows=[]; objects=[]
+    for did in (1,2,3):
+        for t in (0,1):
+            empty=did==2
+            rows.append(dict(position=0,z_index=3,droplet_id=did,time_index=t,
+                             fam_time_s=120*t,cy5_time_s=120*t+20,
+                             condensate_count_2d=0 if empty else 1,
+                             condensate_area_fraction=0 if empty else .1,
+                             fam_condensate_signal_fraction=None if empty else .2,
+                             fam_top5_signal_fraction=None if empty else .1,
+                             fam_dense_dilute_ratio_bgcorrected=None if empty else 2.,
+                             condensate_diameter_median_um=None if empty else 2.,
+                             condensate_diameter_q25_um=None if empty else 2.,
+                             condensate_diameter_q75_um=None if empty else 2.,
+                             cy5_whole_mean=100.,cy5_whole_mean_bgcorrected=None if empty else 90.,
+                             qc='insufficient_background' if empty else '',circle_center_qc=''))
+            if not empty:
+                objects.append(dict(position=0,z_index=3,droplet_id=did,time_index=t,apparent_diameter_um=2.))
+    pd.DataFrame(rows).to_csv(tmp_path/'droplets.csv',index=False)
+    pd.DataFrame(objects).to_csv(tmp_path/'condensates.csv',index=False)
+    original=(tmp_path/'droplets.csv').read_bytes()
+    out=make_plots(tmp_path)
+    result=json.loads((out/'report.json').read_text())
+    assert result['status']=='complete' and result['plots']==3
+    assert len(list(out.glob('*.png')))==3
+    assert (tmp_path/'droplets.csv').read_bytes()==original
+    hist=pd.read_csv(out/'size_histograms.csv')
+    empty=hist[hist.droplet_id==2]
+    assert empty['count'].eq(0).all()
+    assert empty.fraction_of_detected_condensates.isna().all()
+    assert hist[hist.droplet_id==3]['count'].sum()==2
+    assert not list(out.glob('plot_tables_*'))

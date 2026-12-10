@@ -15,6 +15,15 @@ import numpy as np
 import pandas as pd
 
 
+PLOT_NUMERIC_COLUMNS = (
+    'fam_time_s', 'cy5_time_s', 'condensate_count_2d', 'condensate_area_fraction',
+    'fam_condensate_signal_fraction', 'fam_top5_signal_fraction',
+    'fam_dense_dilute_ratio_bgcorrected', 'condensate_diameter_median_um',
+    'condensate_diameter_q25_um', 'condensate_diameter_q75_um',
+    'cy5_whole_mean', 'cy5_whole_mean_bgcorrected',
+)
+
+
 def import_csv(db, path, table):
     first = True
     for chunk in pd.read_csv(path, chunksize=10000):
@@ -69,6 +78,12 @@ def make_plots(directory):
                     keys = db.execute('SELECT DISTINCT position,z_index,droplet_id FROM droplets ORDER BY position,z_index,droplet_id')
                     for key in keys:
                         g = pd.read_sql_query('SELECT * FROM droplets WHERE position=? AND z_index=? AND droplet_id=? ORDER BY time_index', db, params=key)
+                        # SQL NULL-only columns become object/None after selecting
+                        # an individual droplet, even when the source CSV is numeric.
+                        # Preserve missing values as float NaN for every plot; never
+                        # substitute zero sizes or silently coerce invalid text.
+                        for column in PLOT_NUMERIC_COLUMNS:
+                            g[column] = pd.to_numeric(g[column], errors='raise').to_numpy(dtype=np.float64, na_value=np.nan)
                         t0 = db.execute('SELECT MIN(fam_time_s) FROM droplets WHERE position=? AND z_index=?',key[:2]).fetchone()[0]
                         t = (g.fam_time_s.to_numpy()-t0)/60
                         tc = (g.cy5_time_s.to_numpy()-t0)/60
@@ -89,8 +104,12 @@ def make_plots(directory):
                         a[2].axhline(5,ls=':',color='gray',lw=.8); a[2].set_title('FAM signal fraction (%)'); a[2].legend(fontsize=7)
                         a[3].plot(t,g.fam_dense_dilute_ratio_bgcorrected,'o-'); a[3].set_title('FAM dense / dilute (bg corrected)')
                         a[4].plot(t,g.condensate_diameter_median_um,'o-',label='Median')
-                        a[4].fill_between(t,g.condensate_diameter_q25_um,g.condensate_diameter_q75_um,alpha=.2,label='25–75%')
+                        a[4].fill_between(t,g.condensate_diameter_q25_um.to_numpy(dtype=float),
+                                          g.condensate_diameter_q75_um.to_numpy(dtype=float),alpha=.2,label='25–75%')
                         a[4].set_title('Apparent diameter (µm)'); a[4].legend(fontsize=7)
+                        if not np.isfinite(g.condensate_diameter_median_um).any():
+                            message = 'No detected condensates' if g.condensate_count_2d.eq(0).all() else 'No valid size measurements'
+                            a[4].text(.5,.5,message,ha='center',va='center',transform=a[4].transAxes,fontsize=8)
                         a[5].plot(tc,g.cy5_whole_mean,'o-',label='Raw')
                         a[5].plot(tc,g.cy5_whole_mean_bgcorrected,'s-',label='Background corrected')
                         a[5].set_title('Cy5 mean intensity'); a[5].legend(fontsize=7)
