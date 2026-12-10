@@ -239,3 +239,71 @@ def test_circle_fit_does_not_treat_image_edge_as_a_chord():
     c = fit_circles(labels, 50)[0]
     assert not c.excluded
     assert (c.center_y_px, c.center_x_px, c.fitted_radius_px) == pytest.approx((40, 2, 25), abs=.3)
+
+
+def test_cy5_center_is_independent_of_asymmetric_fam_outline():
+    from droplet_analysis import fit_channel_circles
+    yy, xx = np.mgrid[:140, :160]
+    fam = (((yy-70)**2+(xx-70)**2 < 30**2) | ((yy-70)**2+(xx-101)**2 < 16**2)).astype(np.int32)
+    cy5 = ((yy-70)**2+(xx-70)**2 < 32**2).astype(np.int32)
+    old = fit_circles(fam, 70)[0]
+    expected = fit_circles(cy5, 70)[0]
+    new = fit_channel_circles(fam, cy5, 70, .1)[0]
+    assert not new.excluded
+    assert old.center_x_px > 73
+    assert new.center_x_px == expected.center_x_px
+    assert new.center_y_px == expected.center_y_px
+    assert new.center_source == 'cy5'
+    assert new.center_source_label == 1
+    assert new.boundary_center_x_px == old.center_x_px
+
+
+def test_fam_determines_radius_with_cy5_center_held_fixed():
+    from droplet_analysis import fit_channel_circles
+    yy, xx = np.mgrid[:140, :140]
+    cy5 = ((yy-70)**2+(xx-70)**2 < 40**2).astype(np.int32)
+    radii = []
+    for radius in (20, 30):
+        fam = ((yy-70)**2+(xx-70)**2 < radius**2).astype(np.int32)
+        c = fit_channel_circles(fam, cy5, 70, .1)[0]
+        assert not c.excluded
+        assert (c.center_y_px, c.center_x_px) == pytest.approx((70, 70), abs=.01)
+        assert c.fitted_radius_px == pytest.approx(radius, abs=.2)
+        radii.append(c.fitted_radius_px)
+    assert radii[1]-radii[0] == pytest.approx(10, abs=.2)
+
+
+def test_unmatched_cy5_center_does_not_fall_back_to_fam():
+    from droplet_analysis import fit_channel_circles
+    _, _, fam = scene()
+    c = fit_channel_circles(fam, np.zeros_like(fam), 100, .1)[0]
+    assert c.excluded and c.exclusion_reason == 'no_unique_cy5_center'
+    assert np.isnan(c.center_x_px) and np.isnan(c.center_y_px)
+    assert not rasterize_circles([c], fam.shape).any()
+
+
+def test_ambiguous_matches_never_share_one_cy5_center():
+    from droplet_analysis import match_center_regions
+    fam = np.zeros((20, 30), dtype=np.int32)
+    fam[5:15, 5:15] = 1
+    fam[5:15, 15:25] = 2
+    cy5 = (fam > 0).astype(np.int32)
+    # Exact mutual tie: neither droplet is guessed.
+    assert match_center_regions(fam, cy5, .1) == {}
+    cy5[:, 20:] = 0
+    matches = match_center_regions(fam, cy5, .1)
+    assert list(matches) == [1]
+    assert len({m[0] for m in matches.values()}) == len(matches)
+
+
+def test_disjoint_regions_never_match_and_center_config_is_validated():
+    from droplet_analysis import match_center_regions
+    a = np.zeros((20, 20), dtype=np.int32)
+    b = a.copy()
+    a[:5, :5] = 1
+    b[15:, 15:] = 1
+    assert match_center_regions(a, b, .1) == {}
+    with pytest.raises(ValueError):
+        Config(circle_center_source='FAM').validate()
+    with pytest.raises(ValueError):
+        Config(center_match_min_iou=0).validate()

@@ -26,7 +26,9 @@ class Config:
     fam_channel: str = 'auto'
     cy5_channel: str = 'auto'
     bf_channel: str = 'auto'  # 'none' forces FAM boundary detection
-    boundary_source: str = 'auto'  # auto / fam / bf
+    boundary_source: str = 'fam'  # Radius contour: fam / bf / auto
+    circle_center_source: str = 'cy5'  # cy5 / boundary (previous method)
+    center_match_min_iou: float = 0.10
     z_indices: list[int] | None = None  # None = every plane, independently
     positions: list[int] | None = None
     max_timepoints: int | None = None
@@ -72,6 +74,10 @@ class Config:
             raise ValueError('pixel_size_um must be positive')
         if self.boundary_source not in ('auto', 'fam', 'bf'):
             raise ValueError('boundary_source must be auto, fam or bf')
+        if self.circle_center_source not in ('cy5', 'boundary'):
+            raise ValueError('circle_center_source must be cy5 or boundary')
+        if not 0 < self.center_match_min_iou <= 1:
+            raise ValueError('center_match_min_iou must be in (0, 1]')
         if not 0 < self.droplet_boundary_fraction < 1:
             raise ValueError('droplet_boundary_fraction must be between 0 and 1')
         if self.droplet_min_diameter_um >= self.droplet_max_diameter_um:
@@ -191,18 +197,26 @@ class Circle:
     excluded: bool = False
     exclusion_reason: str = ''
     unresolved_partner_ids: str = ''
+    center_source: str = 'boundary'
+    center_source_label: int = 0
+    center_match_iou: float = np.nan
+    center_fit_rmse_px: float = np.nan
+    boundary_center_y_px: float = np.nan
+    boundary_center_x_px: float = np.nan
 
     @property
     def radius_px(self):
         return self.fitted_radius_px * self.radius_scale
 
 
-def fit_circles(labels, max_radius_px):
+def fit_circles(labels, max_radius_px, fixed_centers=None):
     """Geometric least squares of the longest detected exterior contour.
 
     Equal arc-length samples prevent diagonal/pixel staircase weighting bias.
     Contour points on the image edge are not physical droplet boundaries and
-    are omitted. Failed/degenerate fits are retained in the audit CSV.
+    are omitted. With fixed_centers, only radius is fitted (the mean distance
+    to the specified center). Missing centers are excluded, never inferred
+    from the radius contour. Failed fits are retained in the audit CSV.
     """
     circles = []
     for region in measure.regionprops(labels):
@@ -222,11 +236,16 @@ def fit_circles(labels, max_radius_px):
                     & (points[:, 1] > -.49) & (points[:, 1] < labels.shape[1]-.51))
         points = points[physical]
         circle = Circle(int(region.label), *region.centroid, np.nan)
+        if fixed_centers is not None and region.label not in fixed_centers:
+            circle.center_y_px = circle.center_x_px = np.nan
+            circle.excluded, circle.exclusion_reason = True, 'no_unique_cy5_center'
+            circles.append(circle)
+            continue
         if len(points) < 8 or np.linalg.matrix_rank(points - points.mean(axis=0)) < 2:
             circle.excluded, circle.exclusion_reason = True, 'insufficient_circle_boundary'
             circles.append(circle)
             continue
-        initial_center = np.array(region.centroid)
+        initial_center = np.array(region.centroid if fixed_centers is None else fixed_centers[region.label])
         initial_radius = np.mean(np.linalg.norm(points - initial_center, axis=1))
         if initial_radius <= .5:
             circle.excluded, circle.exclusion_reason = True, 'insufficient_circle_boundary'
@@ -234,6 +253,14 @@ def fit_circles(labels, max_radius_px):
             continue
         def residual(params):
             return np.linalg.norm(points - params[:2], axis=1) - params[2]
+        if fixed_centers is not None:
+            circle.center_y_px, circle.center_x_px = map(float, initial_center)
+            circle.fitted_radius_px = float(initial_radius)
+            circle.fit_rmse_px = float(np.sqrt(np.mean(residual([*initial_center, initial_radius])**2)))
+            if not np.all(np.isfinite(initial_center)) or not np.isfinite(initial_radius) or initial_radius > max_radius_px:
+                circle.excluded, circle.exclusion_reason = True, 'circle_fit_failed_or_out_of_range'
+            circles.append(circle)
+            continue
         fit = least_squares(residual, [*initial_center, initial_radius],
                             bounds=([-np.inf, -np.inf, .5], [np.inf, np.inf, np.inf]),
                             max_nfev=300)
@@ -242,6 +269,53 @@ def fit_circles(labels, max_radius_px):
         if not fit.success or not np.all(np.isfinite(fit.x)) or circle.fitted_radius_px > max_radius_px:
             circle.excluded, circle.exclusion_reason = True, 'circle_fit_failed_or_out_of_range'
         circles.append(circle)
+    return circles
+
+
+def match_center_regions(boundary_labels, center_labels, min_iou):
+    """Mutual unique best IoU matches. No Cy5 region can serve two droplets."""
+    nr, nc = int(boundary_labels.max()), int(center_labels.max())
+    if nr == 0 or nc == 0:
+        return {}
+    scores = np.zeros((nr, nc), dtype=float)
+    center_area = np.bincount(center_labels.ravel(), minlength=nc+1)[1:]
+    for r in measure.regionprops(boundary_labels):
+        overlap = np.bincount(center_labels[r.slice][r.image], minlength=nc+1)[1:]
+        union = r.area + center_area - overlap
+        scores[r.label-1] = np.divide(overlap, union, out=np.zeros(nc), where=union > 0)
+    matches = {}
+    for i in range(nr):
+        j = int(np.argmax(scores[i]))
+        score = scores[i, j]
+        if score < min_iou or int(np.argmax(scores[:, j])) != i:
+            continue
+        if np.count_nonzero(np.isclose(scores[i], score, rtol=0, atol=1e-12)) != 1:
+            continue
+        if np.count_nonzero(np.isclose(scores[:, j], score, rtol=0, atol=1e-12)) != 1:
+            continue
+        matches[i+1] = (j+1, float(score))
+    return matches
+
+
+def fit_channel_circles(boundary_labels, cy5_labels, max_radius_px, min_iou):
+    """Independent Cy5 circle centers + fixed-center radius from FAM/BF contour."""
+    center_fits = {c.droplet_id: c for c in fit_circles(cy5_labels, max_radius_px)}
+    matches = match_center_regions(boundary_labels, cy5_labels, min_iou)
+    fixed_centers = {i: (center_fits[j].center_y_px, center_fits[j].center_x_px)
+                     for i, (j, _) in matches.items() if not center_fits[j].excluded}
+    previous = {c.droplet_id: c for c in fit_circles(boundary_labels, max_radius_px)}
+    circles = fit_circles(boundary_labels, max_radius_px, fixed_centers)
+    for c in circles:
+        c.center_source = 'cy5'
+        old = previous[c.droplet_id]
+        if not old.excluded:
+            c.boundary_center_y_px, c.boundary_center_x_px = old.center_y_px, old.center_x_px
+        if c.droplet_id in matches:
+            j, score = matches[c.droplet_id]
+            c.center_source_label, c.center_match_iou = j, score
+            c.center_fit_rmse_px = center_fits[j].fit_rmse_px
+            if center_fits[j].excluded:
+                c.excluded, c.exclusion_reason = True, 'cy5_center_fit_failed'
     return circles
 
 
@@ -503,7 +577,7 @@ def save_circle_qc(img, detected, circles, path):
     if edges.any():
         ax.contour(edges, levels=[.5], colors=['cyan'], linewidths=.3)
     for c in circles:
-        if not np.isfinite(c.fitted_radius_px):
+        if not np.all(np.isfinite([c.fitted_radius_px, c.center_x_px, c.center_y_px])):
             continue
         center = (c.center_x_px/d, c.center_y_px/d)
         ax.add_patch(CirclePatch(center, c.fitted_radius_px/d, fill=False,
@@ -511,7 +585,7 @@ def save_circle_qc(img, detected, circles, path):
         if not c.excluded:
             ax.add_patch(CirclePatch(center, c.radius_px/d, fill=False, color='lime', lw=.8))
         ax.text(*center, str(c.droplet_id), color='red' if c.excluded else 'lime', fontsize=6, clip_on=True)
-    ax.set_title('Cyan: detected outline; yellow dashed: fitted circle\nGreen: fixed mask; red dashed: excluded')
+    ax.set_title('Cyan: radius contour; yellow dashed: fitted circle\nGreen: fixed mask; red dashed: excluded (see circles.csv for unmatched centers)')
     ax.set_xlim(0, img.shape[1]/d)
     ax.set_ylim(img.shape[0]/d, 0)
     ax.axis('off')
@@ -575,6 +649,7 @@ def run(path, output_root, cfg=None):
             if not ps or not zs or set(ps)-set(available_p) or set(zs)-set(available_z):
                 raise ValueError('Requested position/Z indices do not exist')
             manifest.update(channels=dict(fam=fam_i, cy5=cy5_i, bf=bf_i), boundary_source=source,
+                            circle_center_source=cfg.circle_center_source,
                             pixel_size_um=px, positions=ps, z_indices=zs,
                             time_note='Per-channel ND2 metadata times; equal timestamps may not resolve sequential channel delays.')
             manifest_path.write_text(json.dumps(manifest, indent=2))
@@ -613,11 +688,20 @@ def run(path, output_root, cfg=None):
                         tc = float(md[cy5_i].time.relativeTimeMs)/1000
                         if ti == 0:
                             detected = detect_droplets(boundary, px, cfg, source)
-                            circles = resolve_circle_overlaps(fit_circles(detected, cfg.droplet_max_diameter_um/px/2))
+                            if cfg.circle_center_source == 'cy5':
+                                # Full-field independent segmentation, not an intensity
+                                # centroid clipped to the potentially biased FAM ROI.
+                                center_labels = detect_droplets(cy5, px, cfg, 'fam')
+                                circles = fit_channel_circles(detected, center_labels,
+                                            cfg.droplet_max_diameter_um/px/2, cfg.center_match_min_iou)
+                            else:
+                                center_labels = detected
+                                circles = fit_circles(detected, cfg.droplet_max_diameter_um/px/2)
+                            circles = resolve_circle_overlaps(circles)
                             labels = rasterize_circles(circles, detected.shape)
                             # Excluded droplets and the water annulus removed by shrinking
                             # must not contaminate the external oil-background estimate.
-                            background_exclusion = detected > 0
+                            background_exclusion = (detected > 0) | (center_labels > 0)
                             geometry = {c.droplet_id: dict(circle_center_y_px=c.center_y_px,
                                         circle_center_x_px=c.center_x_px, circle_fitted_radius_um=c.fitted_radius_px*px,
                                         circle_radius_um=c.radius_px*px, circle_radius_scale=c.radius_scale)
@@ -626,9 +710,9 @@ def run(path, output_root, cfg=None):
                                                **asdict(c), final_radius_px=c.radius_px if not c.excluded else np.nan,
                                                final_radius_um=c.radius_px*px if not c.excluded else np.nan) for c in circles])
                             np.savez_compressed(out/'masks'/f'p{p:03d}_z{z:03d}_reference.npz',
-                                                labels=labels, detected_labels=detected)
+                                                labels=labels, detected_labels=detected, center_labels=center_labels)
                             save_circle_qc(boundary, detected, circles, out/'circle_qc'/f'p{p:03d}_z{z:03d}.png')
-                            del detected
+                            del detected, center_labels
                         current, shift, flag = labels, (0., 0.), 'fixed_circle_mask'
                         context = dict(position=p, z_index=z, time_index=t, frame_index=fi,
                                        fam_time_s=tf, cy5_time_s=tc, channel_delta_s=tc-tf,
