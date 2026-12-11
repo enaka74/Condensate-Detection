@@ -1,0 +1,5 @@
+__pycache__/
+.pytest_cache/
+*.nd2
+droplet_results/
+.venv/

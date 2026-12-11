@@ -2,6 +2,19 @@
 
 Python scripts for detecting condensates (blob-like objects) in fluorescence microscopy images using edge-based thresholding, then exporting measurements such as area, equivalent diameter, and eccentricity.
 
+## Water-in-oil droplets: FAM condensates + Cy5 time series
+
+A new, separate pipeline handles ND2 time lapse, multiple XY positions and Z planes, reading **one acquisition frame at a time**. By default it independently detects Cy5 regions, matches them one-to-one to FAM regions, finds the summit of each smoothed Cy5 brightness mound, and fits radii to FAM contours with those centers held fixed. Smoothing uses sigma = max(1 µm, 0.25 × Cy5 equivalent radius), with labeled-neighbor suppression and subpixel peak refinement. Center QC and a comparison with the former Cy5 contour centers are saved; set `circle_center_method="contour"` to reproduce that former method. BF radius contours remain optional. It fits circular droplet masks once, shrinks overlapping circles by a common radius factor (at most 10%) or excludes both members of impossible pairs, and measures FAM puncta and Cy5 in exactly the same masks at every timepoint; and writes results incrementally to a selected Google Drive folder in Colab.
+
+- [Local Mac instructions: first XY, first 10 timepoints, streamed reads](docs/LOCAL_MAC_JA.md)
+- Local run + per-droplet plots: `python run_local_droplets.py /path/to/file.nd2` (provisional middle Z; use `--preview-z` to inspect focus).
+- [Open in Colab](https://colab.research.google.com/github/enaka74/Condensate-Detection/blob/feat/droplet-timeseries/notebooks/droplet_analysis_colab.ipynb)
+- [Japanese instructions and measurement definitions](docs/DROPLETS_JA.md)
+- CLI: `python droplet_analysis.py input.nd2 --config droplet_config.json --output results`
+- Install **`requirements-droplets.txt`** in a separate environment for this pipeline.
+
+Z planes are analyzed independently: counts are 2D, **not 3D counts**, and must not be summed across Z. Apparent spot size is not a calibrated physical particle diameter. The legacy scripts below remain unchanged.
+
 ## 1) Input
 
 This repository provides two pipelines: **ND2** and **TIFF**.
