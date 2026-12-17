@@ -1,19 +1,15 @@
 """Plane-streamed ND2 analysis of FAM condensates and Cy5 in water droplets.
 
-Measurements are 2D apparent quantities. IDs are local to (position, z).
+Measurements are 2D apparent quantities. IDs are local to (position, reference Z).
 No projection, 3D counting, intensity rescaling, or bleaching correction is applied.
 """
 from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
-import importlib.metadata
+from dataclasses import asdict, dataclass, field
 import json
-import hashlib
 from pathlib import Path
-import uuid
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -32,8 +28,15 @@ class Config:
     center_peak_smooth_fraction: float = 0.25  # Gaussian sigma / Cy5 equivalent radius
     center_peak_min_smooth_um: float = 1.0
     center_match_min_iou: float = 0.10
-    z_indices: list[int] | None = None  # None = every plane, independently
+    z_indices: list[int] | None = None  # Fixed: independent planes; autofocus: candidates
     positions: list[int] | None = None
+    position_samples: dict[str, str] = field(default_factory=dict)
+    focus_mode: str = 'fixed'  # fixed / frame / droplet; autofocus requires BF
+    focus_reference_z: int | None = None  # Initial mask plane; default middle candidate
+    focus_downsample: int = 2
+    focus_band_um: float = 3.0  # Half-width around fitted (unshrunk) contour radius
+    focus_smooth_um: float = 0.5
+    focus_switch_margin: float = 0.05  # Keep previous Z within 5% of best score
     max_timepoints: int | None = None
     pixel_size_um: float | None = None
     droplet_min_diameter_um: float = 8.0
@@ -94,6 +97,27 @@ class Config:
             raise ValueError('Droplet minimum diameter must be less than maximum')
         if self.registration:
             raise ValueError('Circular masks are fixed at all times. Set registration=false in older configs.')
+        if self.focus_mode not in ('fixed', 'frame', 'droplet'):
+            raise ValueError('focus_mode must be fixed, frame or droplet')
+        for name in ('focus_band_um', 'focus_smooth_um'):
+            if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+                raise ValueError(f'{name} must be finite and positive')
+        if not isinstance(self.focus_downsample, int) or self.focus_downsample < 1:
+            raise ValueError('focus_downsample must be a positive integer')
+        if not 0 <= self.focus_switch_margin < 1:
+            raise ValueError('focus_switch_margin must be in [0, 1)')
+        if self.focus_reference_z is not None and (not isinstance(self.focus_reference_z, int) or self.focus_reference_z < 0):
+            raise ValueError('focus_reference_z must be a nonnegative integer')
+        for name in ('positions', 'z_indices'):
+            values = getattr(self, name)
+            if values is not None and (not values or any(not isinstance(v, int) or v < 0 for v in values)
+                                       or len(set(values)) != len(values)):
+                raise ValueError(f'{name} must contain unique nonnegative integers')
+        if not isinstance(self.position_samples, dict) or any(
+            not isinstance(k, str) or not k.isdecimal() or str(int(k)) != k
+            or not isinstance(v, str) or not v.strip() for k, v in self.position_samples.items()
+        ):
+            raise ValueError('position_samples must map zero-based XY strings to nonempty sample names')
 
 
 def robust_sigma(x):
@@ -597,11 +621,13 @@ def localization_metrics(fam, interior, dense, background):
     return float(dense_fraction), float(top/total)
 
 
-def quantify(fam, cy5, labels, px, cfg, saturation=65535, background_exclusion=None):
+def quantify(fam, cy5, labels, px, cfg, saturation=65535, background_exclusion=None, droplet_ids=None):
     rows, spots = [], []
     spot_image = np.zeros(labels.shape, dtype=np.int32)
     ring_px = max(1, int(np.ceil(cfg.background_ring_um / px)))
     for r in measure.regionprops(labels):
+        if droplet_ids is not None and r.label not in droplet_ids:
+            continue
         y0, x0, y1, x1 = r.bbox
         pad = ring_px + 2
         y0, x0 = max(0, y0-pad), max(0, x0-pad)
@@ -694,7 +720,7 @@ class CSVWriter:
         self.file.close()
 
 
-def save_overlay(fam, cy5, labels, spots, path, title):
+def save_overlay(fam, cy5, labels, spots, path, title, bf=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -704,8 +730,9 @@ def save_overlay(fam, cy5, labels, spots, path, title):
     d = max(1, int(np.ceil(max(fam.shape)/1200)))
     droplet_edges = ndi.maximum_filter(segmentation.find_boundaries(labels), size=d)[::d, ::d]
     spot_edges = ndi.maximum_filter(segmentation.find_boundaries(spots), size=d)[::d, ::d]
-    fig, axes = plt.subplots(1, 2, figsize=(14, 7))
-    for ax, img, name in zip(axes, (fam, cy5), ('FAM', 'Cy5')):
+    images = (fam, cy5) if bf is None else (fam, cy5, bf)
+    fig, axes = plt.subplots(1, len(images), figsize=(7*len(images), 7))
+    for ax, img, name in zip(axes, images, ('FAM', 'Cy5', 'Bright field')):
         lo, hi = np.percentile(img, (1, 99.8))
         ax.imshow(img[::d, ::d], cmap='gray', vmin=lo, vmax=hi)
         if labels.any():
@@ -804,146 +831,9 @@ def inspect_nd2(path):
 
 
 def run(path, output_root, cfg=None):
-    """Stream one CYX acquisition frame at a time; output into a unique directory."""
-    import nd2
-    cfg = cfg or Config()
-    cfg.validate()
-    path, output_root = Path(path), Path(output_root)
-    out = output_root / (path.stem.replace(' ', '_') + '_' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:8])
-    out.mkdir(parents=True, exist_ok=False)
-    (out / 'overlays').mkdir()
-    (out / 'masks').mkdir()
-    (out / 'circle_qc').mkdir()
-    (out / 'center_qc').mkdir()
-    metadata = inspect_nd2(path)
-    manifest = dict(input_name=path.name, input_size_bytes=path.stat().st_size, config=asdict(cfg),
-                    analysis_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                    metadata=metadata, status='running', measurement_mode='independent_2d_planes',
-                    mask_mode='fixed_fitted_circles', overlap_max_radius_shrink=0.10,
-                    versions={p: importlib.metadata.version(p) for p in ('nd2', 'numpy', 'scipy', 'scikit-image')})
-    manifest_path = out / 'run.json'
-    manifest_path.write_text(json.dumps(manifest, indent=2))
-    writers = []
-    try:
-        with nd2.ND2File(path) as f:
-            names = metadata['channels']
-            fam_i = resolve_channel(names, cfg.fam_channel, 'fam')
-            cy5_i = resolve_channel(names, cfg.cy5_channel, 'cy5')
-            bf_i = resolve_channel(names, cfg.bf_channel, 'bf', optional=True)
-            if fam_i == cy5_i or bf_i in (fam_i, cy5_i):
-                raise ValueError('FAM, Cy5 and BF must be distinct channels')
-            source = ('bf' if bf_i is not None else 'fam') if cfg.boundary_source == 'auto' else cfg.boundary_source
-            if source == 'bf' and bf_i is None:
-                raise ValueError('BF requested but no BF channel found')
-            boundary_i = bf_i if source == 'bf' else fam_i
-            px = cfg.pixel_size_um or metadata['voxel_um']['x']
-            if not np.isfinite(px) or px <= 0:
-                raise ValueError('Missing spatial calibration; set pixel_size_um')
-            if cfg.pixel_size_um is None and not np.isclose(px, metadata['voxel_um']['y']):
-                raise ValueError('Anisotropic XY pixels are not supported')
-            mapping = frame_map(f.loop_indices)
-            available_p = sorted({p for p, z, t in mapping})
-            available_z = sorted({z for p, z, t in mapping})
-            ps = available_p if cfg.positions is None else cfg.positions
-            zs = available_z if cfg.z_indices is None else cfg.z_indices
-            if not ps or not zs or set(ps)-set(available_p) or set(zs)-set(available_z):
-                raise ValueError('Requested position/Z indices do not exist')
-            manifest.update(channels=dict(fam=fam_i, cy5=cy5_i, bf=bf_i), boundary_source=source,
-                            circle_center_source=cfg.circle_center_source,
-                            circle_center_method=cfg.circle_center_method if cfg.circle_center_source == 'cy5' else 'contour',
-                            pixel_size_um=px, positions=ps, z_indices=zs,
-                            time_note='Per-channel ND2 metadata times; equal timestamps may not resolve sequential channel delays.')
-            manifest_path.write_text(json.dumps(manifest, indent=2))
-            # Derive measurement schema without keeping any image sequence in memory.
-            dummy = np.ones((20, 20), np.uint16)
-            dr, ds, _ = quantify(dummy, dummy, dummy.astype(np.int32), px, cfg)
-            spot_fields = ['droplet_id', 'condensate_id', 'centroid_y_px', 'centroid_x_px',
-                           'apparent_area_um2', 'apparent_diameter_um', 'fam_mean', 'cy5_mean',
-                           'fam_dilute_mean', 'fam_excess', 'fam_dense_dilute_ratio_bgcorrected', 'qc']
-            context_fields = ['position', 'z_index', 'time_index', 'frame_index', 'fam_time_s', 'cy5_time_s', 'bf_time_s',
-                              'channel_delta_s', 'stage_z_um', 'shift_y_px', 'shift_x_px', 'frame_qc']
-            geometry_fields = ['circle_center_y_px', 'circle_center_x_px', 'circle_fitted_radius_um',
-                               'circle_radius_um', 'circle_radius_scale', 'circle_center_qc']
-            droplets = CSVWriter(out/'droplets.csv', context_fields + list(dr[0]) + geometry_fields)
-            objects = CSVWriter(out/'condensates.csv', context_fields + spot_fields)
-            frames = CSVWriter(out/'frames.csv', context_fields + ['droplet_count', 'status'])
-            circle_fields = ['position', 'z_index', 'reference_time_index'] + list(asdict(Circle(1, 0, 0, 1))) + ['final_radius_px', 'final_radius_um']
-            circle_audit = CSVWriter(out/'circles.csv', circle_fields)
-            writers.extend([droplets, objects, frames, circle_audit])
-            bits = f.attributes.bitsPerComponentSignificant
-            saturation = (2**bits-1) if np.issubdtype(f.dtype, np.integer) else np.inf
-            for p in ps:
-                for z in zs:
-                    ts = sorted(t for pp, zz, t in mapping if pp == p and zz == z)
-                    if cfg.max_timepoints:
-                        ts = ts[:cfg.max_timepoints]
-                    if not ts:
-                        continue
-                    labels = None
-                    for ti, t in enumerate(ts):
-                        fi = mapping[p, z, t]
-                        frame = read_plane(f, fi)
-                        fam, cy5, boundary = frame[fam_i], frame[cy5_i], frame[boundary_i]
-                        md = f.frame_metadata(fi).channels
-                        tf = float(md[fam_i].time.relativeTimeMs)/1000
-                        tc = float(md[cy5_i].time.relativeTimeMs)/1000
-                        if ti == 0:
-                            detected = detect_droplets(boundary, px, cfg, source)
-                            if cfg.circle_center_source == 'cy5':
-                                # Full-field independent segmentation, not an intensity
-                                # centroid clipped to the potentially biased FAM ROI.
-                                center_labels = detect_droplets(cy5, px, cfg, 'fam')
-                                circles = fit_channel_circles(detected, center_labels,
-                                            cfg.droplet_max_diameter_um/px/2, cfg.center_match_min_iou,
-                                            cy5_image=cy5, px=px, cfg=cfg)
-                            else:
-                                center_labels = detected
-                                circles = fit_circles(detected, cfg.droplet_max_diameter_um/px/2)
-                            circles = resolve_circle_overlaps(circles)
-                            labels = rasterize_circles(circles, detected.shape)
-                            # Excluded droplets and the water annulus removed by shrinking
-                            # must not contaminate the external oil-background estimate.
-                            background_exclusion = (detected > 0) | (center_labels > 0)
-                            geometry = {c.droplet_id: dict(circle_center_y_px=c.center_y_px,
-                                        circle_center_x_px=c.center_x_px, circle_fitted_radius_um=c.fitted_radius_px*px,
-                                        circle_radius_um=c.radius_px*px, circle_radius_scale=c.radius_scale,
-                                        circle_center_qc=c.center_qc)
-                                        for c in circles if not c.excluded}
-                            circle_audit.write([dict(position=p, z_index=z, reference_time_index=t,
-                                               **asdict(c), final_radius_px=c.radius_px if not c.excluded else np.nan,
-                                               final_radius_um=c.radius_px*px if not c.excluded else np.nan) for c in circles])
-                            np.savez_compressed(out/'masks'/f'p{p:03d}_z{z:03d}_reference.npz',
-                                                labels=labels, detected_labels=detected, center_labels=center_labels)
-                            save_circle_qc(boundary, detected, circles, out/'circle_qc'/f'p{p:03d}_z{z:03d}.png')
-                            save_center_qc(cy5, circles, out/'center_qc'/f'p{p:03d}_z{z:03d}.png')
-                            del detected, center_labels
-                        current, shift, flag = labels, (0., 0.), 'fixed_circle_mask'
-                        context = dict(position=p, z_index=z, time_index=t, frame_index=fi,
-                                       fam_time_s=tf, cy5_time_s=tc, channel_delta_s=tc-tf,
-                                       bf_time_s=float(md[bf_i].time.relativeTimeMs)/1000 if bf_i is not None else np.nan,
-                                       stage_z_um=md[fam_i].position.stagePositionUm.z,
-                                       shift_y_px=shift[0], shift_x_px=shift[1], frame_qc=flag)
-                        rows, spot_rows, spot_img = quantify(fam, cy5, current, px, cfg, saturation, background_exclusion)
-                        droplets.write([{**context, **r, **geometry[r['droplet_id']]} for r in rows])
-                        objects.write([{**context, **r} for r in spot_rows])
-                        frames.write([{**context, 'droplet_count': len(rows),
-                                       'status': 'ok' if rows else 'no_droplets'}])
-                        if ti % cfg.overlay_every == 0:
-                            save_overlay(fam, cy5, current, spot_img,
-                                         out/'overlays'/f'p{p:03d}_z{z:03d}_t{t:05d}.png', f'P={p}, Z={z}, T={t}')
-                            np.savez_compressed(out/'masks'/f'p{p:03d}_z{z:03d}_t{t:05d}_spots.npz',
-                                                droplet_labels=current, condensate_labels=spot_img)
-                        print(f'P{p} Z{z} T{t}: {len(rows)} droplets, {len(spot_rows)} candidate condensates', flush=True)
-                        del frame, fam, cy5, boundary, current, spot_img
-            manifest['status'] = 'complete'
-    except Exception as exc:
-        manifest.update(status='failed', error=str(exc))
-        raise
-    finally:
-        for w in writers:
-            w.close()
-        manifest_path.write_text(json.dumps(manifest, indent=2))
-    return out
+    """Stream fixed planes or select BF focus while preserving reference IDs."""
+    from droplet_runner import run as run_streamed
+    return run_streamed(path, output_root, cfg)
 
 
 def main():

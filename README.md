@@ -13,7 +13,14 @@ A new, separate pipeline handles ND2 time lapse, multiple XY positions and Z pla
 - CLI: `python droplet_analysis.py input.nd2 --config droplet_config.json --output results`
 - Install **`requirements-droplets.txt`** in a separate environment for this pipeline.
 
-Z planes are analyzed independently: counts are 2D, **not 3D counts**, and must not be summed across Z. Apparent spot size is not a calibrated physical particle diameter. The legacy scripts below remain unchanged.
+By default, Z planes are analyzed independently. Optional **BF focus selection per timepoint and droplet** keeps a fixed reference mask and ID while choosing a measured Z. The two-pass reader scans Z sequentially, then rereads only distinct selected planes; each droplet is quantified once per timepoint. Sample labels can group several XY fields. Focus decisions, candidate scores and processing timings are saved. See [autofocus and sample grouping](docs/LOCAL_MAC_JA.md).
+
+```bash
+python run_local_droplets.py /path/to/new_data.nd2 \
+  --config droplet_focus_4xy.json --first 3
+```
+
+This example maps XY 0/1 to Sample1 and XY 2/3 to Sample2. Use `--first all` for every timepoint. BF autofocus is a boundary-sharpness heuristic: inspect the selected BF/FAM images before interpreting results. Counts remain 2D, **not 3D counts**, and must not be summed across Z. Apparent spot size is not a calibrated physical particle diameter. The legacy scripts below remain unchanged.
 
 ## 1) Input
 

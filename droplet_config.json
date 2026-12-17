@@ -32,5 +32,12 @@
   "min_background_pixels": 100,
   "circle_center_method": "smoothed_peak",
   "center_peak_smooth_fraction": 0.25,
-  "center_peak_min_smooth_um": 1.0
+  "center_peak_min_smooth_um": 1.0,
+  "focus_mode": "fixed",
+  "focus_reference_z": null,
+  "focus_downsample": 2,
+  "focus_band_um": 3.0,
+  "focus_smooth_um": 0.5,
+  "focus_switch_margin": 0.05,
+  "position_samples": {}
 }

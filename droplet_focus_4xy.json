@@ -1,0 +1,22 @@
+{
+  "focus_mode": "droplet",
+  "focus_reference_z": null,
+  "focus_downsample": 2,
+  "focus_band_um": 3.0,
+  "focus_smooth_um": 0.5,
+  "focus_switch_margin": 0.05,
+  "boundary_source": "fam",
+  "circle_center_source": "cy5",
+  "circle_center_method": "smoothed_peak",
+  "bf_channel": "auto",
+  "positions": [0, 1, 2, 3],
+  "position_samples": {
+    "0": "Sample1",
+    "1": "Sample1",
+    "2": "Sample2",
+    "3": "Sample2"
+  },
+  "z_indices": null,
+  "max_timepoints": 10,
+  "overlay_every": 1
+}
