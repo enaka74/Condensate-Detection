@@ -69,6 +69,8 @@ def resolve_settings(args, info):
     cfg = replace(cfg, positions=ps, z_indices=zs, max_timepoints=first, focus_mode=mode,
                   position_samples=groups,
                   focus_reference_z=args.reference_z if args.reference_z is not None else cfg.focus_reference_z,
+                  focus_channel=args.focus_channel if args.focus_channel is not None else cfg.focus_channel,
+                  tracking_mode=args.tracking if args.tracking is not None else cfg.tracking_mode,
                   bf_channel=args.bf_channel if args.bf_channel is not None else cfg.bf_channel,
                   overlay_every=args.overlay_every if args.overlay_every is not None else values.get('overlay_every',1))
     cfg.validate()
@@ -117,7 +119,9 @@ def main(argv=None):
     p.add_argument('--sample-groups', help='Quoted mapping, e.g. "Sample1=0,1;Sample2=2,3"; selects these XYs unless overridden')
     p.add_argument('--first', help='Number of initial timepoints or all; default 10 without config')
     p.add_argument('--z', help='middle, all, or indices e.g. 2,3; autofocus defaults to all candidates')
-    p.add_argument('--focus', choices=('fixed','frame','droplet'), help='Fixed Z or BF selection per frame/per droplet')
+    p.add_argument('--focus', choices=('fixed','frame','droplet'), help='Fixed Z or focus selection per frame/per droplet')
+    p.add_argument('--focus-channel', choices=('cy5','bf'), help='Focus image source; default Cy5')
+    p.add_argument('--tracking',choices=('none','global','local'),help='Cy5 XY correction: local includes global correction')
     p.add_argument('--reference-z', type=int, help='Initial fixed-mask plane for autofocus; default middle candidate')
     p.add_argument('--bf-channel', help='Exact BF channel name or zero-based channel index')
     p.add_argument('--overlay-every', type=int, help='Save images/masks every N timepoints; measurements still use every timepoint')

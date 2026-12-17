@@ -125,6 +125,7 @@ def make_plots(directory):
     (report/'report.json').write_text(json.dumps(status, indent=2))
     bins = np.linspace(0, run['config']['spot_max_diameter_um'], 33)
     auto = run.get('measurement_mode') == 'focus_selected_2d'
+    moving = run.get('mask_mode') == 'tracked_centers_fixed_radii'
     try:
         with tempfile.TemporaryDirectory(prefix='plot_tables_', dir=report) as temporary:
             with sqlite3.connect(str(Path(temporary)/'tables.sqlite')) as db:
@@ -139,9 +140,11 @@ def make_plots(directory):
                 with open(report/'size_histograms.csv','w',newline='') as hf, open(report/'index.html','w') as index:
                     writer = csv.writer(hf)
                     writer.writerow(['sample_id','position','track_z_index','z_index','droplet_id','time_index','fam_time_s','diameter_bin_left_um','diameter_bin_right_um','count','fraction_of_detected_condensates'])
-                    index.write('<!doctype html><meta charset="utf-8"><title>Droplet time series</title><h1>ドロップレット別時系列</h1><p>固定ROI・2D断面の測定です。Z間の個数は合算しません。各PNGの左上から個数、面積割合、FAM集中率、コントラスト、サイズ、Cy5、サイズ分布、QCを表示します。検出なしのサイズは欠測です。</p><p>FAM集中率は負の背景補正値を0とした内部蛍光から計算します。上位5%割合は一様なら5%です。直線は測定点の接続であり、その間の実測値ではありません。</p><ul>')
+                    index.write('<!doctype html><meta charset="utf-8"><title>Droplet time series</title><h1>ドロップレット別時系列</h1><p>半径を固定した円形ROIによる2D断面の測定です。追跡モードでは中心が移動します。Z間の個数は合算しません。各PNGに個数、面積割合、FAM集中率、コントラスト、サイズ、Cy5、サイズ分布、QCを表示し、モードに応じて選択Zや変位を追加します。検出なしのサイズは欠測です。</p><p>FAM集中率は負の背景補正値を0とした内部蛍光から計算します。上位5%割合は一様なら5%です。直線は測定点の接続であり、その間の実測値ではありません。</p><ul>')
                     if auto:
-                        index.write('</ul><p>BF focus selection: IDs and XY masks stay fixed while measured Z may change. The ninth-panel layout includes selected Z and QC. BF sharpness requires visual validation against fluorescence focus. These are apparent 2D measurements.</p><ul>')
+                        index.write('</ul><p>Focus selection: IDs and circle radii stay fixed while measured Z may change. Inspect the selected-Z plot and QC. Focus scores require visual validation. These are apparent 2D measurements.</p><ul>')
+                    if moving:
+                        index.write('</ul><p>Cy5 position tracking: masks move with each droplet. Orange dashed circles in overlays are unreliable and are not quantified. Missing tracking measurements remain NaN, including counts and histogram counts; zero means a valid measurement with no detected condensates.</p><ul>')
                     keys = db.execute('SELECT DISTINCT position,track_z_index,droplet_id FROM droplets ORDER BY position,track_z_index,droplet_id')
                     for key in keys:
                         g = pd.read_sql_query('SELECT * FROM droplets WHERE position=? AND track_z_index=? AND droplet_id=? ORDER BY time_index', db, params=key)
@@ -156,15 +159,22 @@ def make_plots(directory):
                         t0 = db.execute('SELECT MIN(fam_time_s) FROM droplets WHERE position=? AND track_z_index=?',key[:2]).fetchone()[0]
                         t = (g.fam_time_s.to_numpy()-t0)/60
                         tc = (g.cy5_time_s.to_numpy()-t0)/60
-                        h = np.zeros((len(bins)-1,len(g)),dtype=np.int64)
+                        h = np.zeros((len(bins)-1,len(g)),dtype=float)
                         for k,row in enumerate(g.itertuples()):
                             h[:,k] = size_histogram(db, key, row.time_index, bins)
-                            if h[:,k].sum() != row.condensate_count_2d:
+                            if not np.isfinite(row.condensate_count_2d):
+                                if h[:,k].sum() != 0:
+                                    raise ValueError('Missing measurement has object rows')
+                                h[:,k] = np.nan
+                            elif h[:,k].sum() != row.condensate_count_2d:
                                 raise ValueError('Droplet counts do not match object CSV')
                             total = h[:,k].sum()
                             for j,count in enumerate(h[:,k]):
-                                writer.writerow([row.sample_id,key[0],key[1],row.z_index,key[2],row.time_index,row.fam_time_s,bins[j],bins[j+1],int(count),count/total if total else np.nan])
-                        fig, axs = plt.subplots(3,3,figsize=(16,11)) if auto else plt.subplots(2,4,figsize=(16,8))
+                                writer.writerow([row.sample_id,key[0],key[1],row.z_index,key[2],row.time_index,row.fam_time_s,bins[j],bins[j+1],int(count) if np.isfinite(count) else np.nan,count/total if total > 0 else np.nan])
+                        if moving:
+                            fig,axs = plt.subplots(3,4,figsize=(18,12))
+                        else:
+                            fig, axs = plt.subplots(3,3,figsize=(16,11)) if auto else plt.subplots(2,4,figsize=(16,8))
                         a = axs.ravel()
                         a[0].plot(t,g.condensate_count_2d,'o-'); a[0].set_title('Condensate count (2D)')
                         a[1].plot(t,100*g.condensate_area_fraction,'o-'); a[1].set_title('Condensate area / interior (%)')
@@ -189,11 +199,12 @@ def make_plots(directory):
                         a[6].set_xticks(np.arange(len(g)),[f'{x:.1f}' for x in t],rotation=60,fontsize=7)
                         a[6].set_title('Diameter distribution (fraction 0–1)')
                         a[6].set_ylabel('Apparent diameter (µm)'); a[6].set_xlabel('Sampled times (min; equal column widths)')
-                        flags = sorted({flag for col in ('qc','circle_center_qc','focus_qc') if col in g for value in g[col].dropna().astype(str) for flag in value.split(';') if flag})
-                        text = f'{g.sample_id.iloc[0]} / XY {key[0]}, reference Z {key[1]}, droplet {key[2]}\n{len(g)} measured timepoints\nFixed circle; no motion correction\n\nQC: '+('\n'.join(flags) if flags else 'none')
-                        qc_axis = a[8] if auto else a[7]
+                        flags = sorted({flag for col in ('qc','circle_center_qc','focus_qc','tracking_qc') if col in g for value in g[col].dropna().astype(str) for flag in value.split(';') if flag})
+                        mode = 'Fixed radius; Cy5 center tracking' if moving else 'Fixed circle; no motion correction'
+                        text = f'{g.sample_id.iloc[0]} / XY {key[0]}, reference Z {key[1]}, droplet {key[2]}\n{g.condensate_count_2d.notna().sum()}/{len(g)} valid measurements\n{mode}\n\nQC: '+('\n'.join(flags) if flags else 'none')
+                        qc_axis = a[11] if moving else (a[8] if auto else a[7])
                         qc_axis.text(0,1,text,va='top',fontsize=8,wrap=True); qc_axis.axis('off')
-                        if auto:
+                        if auto or moving:
                             a[7].step(t,g.z_index,where='mid',label='Selected Z')
                             a[7].plot(t,g.z_index,'o'); a[7].set_title('Selected Z (zero-based)')
                             a[7].set_yticks(run.get('z_indices',sorted(g.z_index.unique())))
@@ -201,6 +212,16 @@ def make_plots(directory):
                             weak = g.focus_qc.fillna('').str.contains('ambiguous|uninformative|insufficient')
                             a[7].scatter(t[weak],g.z_index[weak],color='red',marker='x',s=70,label='Uncertain')
                             a[7].legend(fontsize=7)
+                        if moving:
+                            ok = pd.to_numeric(g.tracking_valid).eq(1).to_numpy()
+                            for axis,column,label in ((a[8],'shift_x_px','X displacement (µm)'),(a[9],'shift_y_px','Y displacement (µm)')):
+                                values = pd.to_numeric(g[column]).to_numpy(dtype=float,na_value=np.nan)*run['pixel_size_um']
+                                axis.plot(t,np.where(ok,values,np.nan),'o-')
+                                axis.set_title(label); axis.set_xlabel('Elapsed minutes'); axis.grid(alpha=.2)
+                            a[10].plot(t,pd.to_numeric(g.tracking_correlation).to_numpy(dtype=float,na_value=np.nan),'o-')
+                            a[10].axhline(run['config']['tracking_min_correlation'],ls=':',color='gray')
+                            a[10].set_title('Cy5 pattern correlation (not a probability)')
+                            a[10].set_xlabel('Elapsed minutes'); a[10].grid(alpha=.2)
                         for ax in a[:6]:
                             ax.set_xlabel('Minutes from first FAM frame'); ax.grid(alpha=.2)
                             left, right = min(t.min(),tc.min()), max(t.max(),tc.max())

@@ -1,4 +1,4 @@
-"""BF focus scoring in fixed droplet boundary bands; no fluorescence-based selection.
+"""Focus scoring in droplet boundary bands; scores never rescale measured intensities.
 
 Scores are heuristic sharpness measures, not a calibrated focal distance.
 Only small crops and an N-droplet by N-Z score table are needed in memory.
@@ -14,6 +14,8 @@ class FocusRegion:
     droplet_id: int
     slices: tuple
     band: np.ndarray
+    interior: np.ndarray
+    background: np.ndarray
 
 
 def focus_regions(circles, labels, px, cfg):
@@ -31,10 +33,13 @@ def focus_regions(circles, labels, px, cfg):
         x1 = min(labels.shape[1], int(np.ceil(cx+radius+padding))+1)
         sl = (slice(y0, y1), slice(x0, x1))
         yy, xx = np.mgrid[y0:y1:d, x0:x1:d]
-        band = np.abs(np.hypot(yy-cy, xx-cx)-radius) <= half_width
+        distance = np.hypot(yy-cy, xx-cx)
+        band = np.abs(distance-radius) <= half_width
         nearby = labels[sl][::d, ::d]
         band &= (nearby == 0) | (nearby == c.droplet_id)
-        regions.append(FocusRegion(c.droplet_id, sl, band))
+        inside = (distance < radius) & ((nearby == 0) | (nearby == c.droplet_id))
+        background = (distance > radius+half_width) & (nearby == 0)
+        regions.append(FocusRegion(c.droplet_id, sl, band, inside, background))
     return regions
 
 
@@ -63,6 +68,36 @@ NaN, so they cannot be mistaken for a confident focus estimate.
         score = float(np.mean((gx*gx + gy*gy)[r.band])) / level**2
         if np.isfinite(score) and score > 1e-12:
             scores[i] = score
+    return scores
+
+
+def score_cy5(image, regions, px, cfg):
+    """Boundary gradient energy / squared background-subtracted interior mean.
+
+Low-SNR crops are invalid rather than amplified by normalization. All processing
+here is for focus decisions only; quantify() still uses original pixel values.
+"""
+    scores = np.full(len(regions),np.nan)
+    d = cfg.focus_downsample
+    sigma = max(cfg.focus_smooth_um/px,d/2)
+    for i,r in enumerate(regions):
+        if min(r.band.sum(),r.interior.sum(),r.background.sum()) < 16:
+            continue
+        raw = np.asarray(image[r.slices],dtype=np.float32)
+        if not np.isfinite(raw).all():
+            continue
+        smooth = ndi.gaussian_filter(raw,sigma)[::d,::d]
+        bg_values = raw[::d,::d][r.background]
+        bg = float(np.median(bg_values))
+        noise = max(1.,float(1.4826*np.median(np.abs(bg_values-bg))))
+        signal = float(np.mean(smooth[r.interior]))-bg
+        if signal < cfg.focus_min_snr*noise:
+            continue
+        gy = ndi.sobel(smooth,axis=0)/(8*d*px)
+        gx = ndi.sobel(smooth,axis=1)/(8*d*px)
+        value = float(np.mean((gy*gy+gx*gx)[r.band]))/signal**2
+        if np.isfinite(value) and value > 1e-12:
+            scores[i] = value
     return scores
 
 

@@ -64,7 +64,7 @@ def install_reader(monkeypatch,tmp_path,channels=3,missing=None,common_focus=Fal
 
 
 def config(**kwargs):
-    return Config(focus_mode='droplet',droplet_min_diameter_um=15,
+    return Config(focus_mode='droplet',focus_channel='bf',droplet_min_diameter_um=15,
                   droplet_max_diameter_um=80,boundary_downsample=2,overlay_every=1,**kwargs)
 
 

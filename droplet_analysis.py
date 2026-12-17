@@ -31,12 +31,23 @@ class Config:
     z_indices: list[int] | None = None  # Fixed: independent planes; autofocus: candidates
     positions: list[int] | None = None
     position_samples: dict[str, str] = field(default_factory=dict)
-    focus_mode: str = 'fixed'  # fixed / frame / droplet; autofocus requires BF
+    focus_mode: str = 'fixed'  # fixed / frame / droplet
+    focus_channel: str = 'cy5'  # cy5 / bf
     focus_reference_z: int | None = None  # Initial mask plane; default middle candidate
     focus_downsample: int = 2
     focus_band_um: float = 3.0  # Half-width around fitted (unshrunk) contour radius
     focus_smooth_um: float = 0.5
     focus_switch_margin: float = 0.05  # Keep previous Z within 5% of best score
+    focus_min_snr: float = 5.0
+    tracking_mode: str = 'none'  # none / global / local (global + individual)
+    tracking_downsample: int = 2
+    tracking_global_max_shift_um: float = 15.0
+    tracking_local_max_shift_um: float = 3.0
+    tracking_radius_fraction: float = 0.25
+    tracking_neighbor_fraction: float = 0.25
+    tracking_min_correlation: float = 0.65
+    tracking_global_min_correlation: float = 0.45
+    tracking_ambiguity_margin: float = 0.05
     max_timepoints: int | None = None
     pixel_size_um: float | None = None
     droplet_min_diameter_um: float = 8.0
@@ -99,6 +110,23 @@ class Config:
             raise ValueError('Circular masks are fixed at all times. Set registration=false in older configs.')
         if self.focus_mode not in ('fixed', 'frame', 'droplet'):
             raise ValueError('focus_mode must be fixed, frame or droplet')
+        if self.focus_channel not in ('cy5', 'bf'):
+            raise ValueError('focus_channel must be cy5 or bf')
+        if self.tracking_mode not in ('none', 'global', 'local'):
+            raise ValueError('tracking_mode must be none, global or local')
+        for name in ('focus_min_snr','tracking_global_max_shift_um','tracking_local_max_shift_um'):
+            if not np.isfinite(getattr(self,name)) or getattr(self,name) <= 0:
+                raise ValueError(f'{name} must be finite and positive')
+        if not isinstance(self.tracking_downsample,int) or self.tracking_downsample < 1:
+            raise ValueError('tracking_downsample must be a positive integer')
+        for name in ('tracking_radius_fraction','tracking_neighbor_fraction'):
+            if not 0 < getattr(self,name) < .5:
+                raise ValueError(f'{name} must be in (0, 0.5)')
+        for name in ('tracking_min_correlation','tracking_global_min_correlation'):
+            if not 0 < getattr(self,name) <= 1:
+                raise ValueError(f'{name} must be in (0, 1]')
+        if not 0 <= self.tracking_ambiguity_margin < 1:
+            raise ValueError('tracking_ambiguity_margin must be in [0, 1)')
         for name in ('focus_band_um', 'focus_smooth_um'):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f'{name} must be finite and positive')
@@ -720,11 +748,13 @@ class CSVWriter:
         self.file.close()
 
 
-def save_overlay(fam, cy5, labels, spots, path, title, bf=None):
+def save_overlay(fam, cy5, labels, spots, path, title, bf=None,
+                 all_circles=None, selected_ids=None, invalid_ids=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     import gc
+    from matplotlib.patches import Circle as CirclePatch
     # Bound plotting memory independently of camera resolution. Measurements
     # and saved masks remain full resolution; max pooling preserves small spots.
     d = max(1, int(np.ceil(max(fam.shape)/1200)))
@@ -735,15 +765,26 @@ def save_overlay(fam, cy5, labels, spots, path, title, bf=None):
     for ax, img, name in zip(axes, images, ('FAM', 'Cy5', 'Bright field')):
         lo, hi = np.percentile(img, (1, 99.8))
         ax.imshow(img[::d, ::d], cmap='gray', vmin=lo, vmax=hi)
-        if labels.any():
+        if labels.any() and all_circles is None:
             ax.contour(droplet_edges, levels=[0.5], colors=['cyan'], linewidths=0.5)
         if name == 'FAM' and spots.any():
             ax.contour(spot_edges, levels=[0.5], colors=['red'], linewidths=0.5)
-        for r in measure.regionprops(labels):
-            ax.text(r.centroid[1]/d, r.centroid[0]/d, str(r.label), color='yellow', fontsize=6)
+        if all_circles is None:
+            for r in measure.regionprops(labels):
+                ax.text(r.centroid[1]/d, r.centroid[0]/d, str(r.label), color='yellow', fontsize=6)
+        else:
+            for c in all_circles:
+                invalid = c.droplet_id in invalid_ids
+                chosen = c.droplet_id in selected_ids
+                color = 'orange' if invalid else ('cyan' if chosen else 'gray')
+                ax.add_patch(CirclePatch((c.center_x_px/d,c.center_y_px/d),c.radius_px/d,
+                    fill=False,edgecolor=color,linewidth=.6,linestyle='--' if invalid else '-'))
+                ax.text(c.center_x_px/d,c.center_y_px/d,str(c.droplet_id),color=color,fontsize=5)
         ax.set_title(name)
         ax.axis('off')
-    fig.suptitle(title + '\nCyan: droplet ROI; red: FAM puncta; display contrast only')
+    legend = ('Cyan: measured here; gray: other Z; orange dashed: unreliable position (not quantified); red: FAM puncta'
+              if all_circles is not None else 'Cyan: droplet ROI; red: FAM puncta; display contrast only')
+    fig.suptitle(title+'\n'+legend)
     fig.tight_layout()
     fig.savefig(path, dpi=140)
     plt.close(fig)

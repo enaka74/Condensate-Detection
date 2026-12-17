@@ -39,5 +39,8 @@
   "focus_band_um": 3.0,
   "focus_smooth_um": 0.5,
   "focus_switch_margin": 0.05,
-  "position_samples": {}
+  "position_samples": {},
+  "focus_channel": "cy5",
+  "tracking_mode": "none",
+  "focus_min_snr": 5.0
 }
