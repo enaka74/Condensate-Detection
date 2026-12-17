@@ -2,6 +2,28 @@
 
 Python scripts for detecting condensates (blob-like objects) in fluorescence microscopy images using edge-based thresholding, then exporting measurements such as area, equivalent diameter, and eccentricity.
 
+## Water-in-oil droplets: FAM condensates + Cy5 time series
+
+A new, separate pipeline handles ND2 time lapse, multiple XY positions and Z planes, reading **one acquisition frame at a time**. By default it independently detects Cy5 regions, matches them one-to-one to FAM regions, finds the summit of each smoothed Cy5 brightness mound, and fits radii to FAM contours with those centers held fixed. Smoothing uses sigma = max(1 µm, 0.25 × Cy5 equivalent radius), with labeled-neighbor suppression and subpixel peak refinement. Center QC and a comparison with the former Cy5 contour centers are saved; set `circle_center_method="contour"` to reproduce that former method. BF radius contours remain optional. It fits circular droplet masks once, shrinks overlapping circles by a common radius factor (at most 10%) or excludes both members of impossible pairs, and measures FAM puncta and Cy5 with fixed radii and optional tracked centers; and writes results incrementally to a selected Google Drive folder in Colab.
+
+- [Local Mac instructions: first XY, first 10 timepoints, streamed reads](docs/LOCAL_MAC_JA.md)
+- Local run + per-droplet plots: `python run_local_droplets.py /path/to/file.nd2` (provisional middle Z; use `--preview-z` to inspect focus).
+- [Open in Colab](https://colab.research.google.com/github/enaka74/Condensate-Detection/blob/feat/droplet-timeseries/notebooks/droplet_analysis_colab.ipynb)
+- [Japanese instructions and measurement definitions](docs/DROPLETS_JA.md)
+- CLI: `python droplet_analysis.py input.nd2 --config droplet_config.json --output results`
+- Install **`requirements-droplets.txt`** in a separate environment for this pipeline.
+
+By default, Z planes are analyzed independently with fixed positions. The supplied `droplet_focus_4xy.json` enables **Cy5 focus selection and Cy5 XY tracking, without BF**. A common-Z thumbnail estimates overall drift; bounded normalized template matching refines individual centers in each candidate plane. Radii and IDs stay fixed. Low-signal, ambiguous, out-of-range or overlapping tracks are recorded as missing measurements, including NaN counts rather than zeros. Gray overlay circles show other-Z tracks; orange dashed circles are unreliable and not quantified.
+
+```bash
+python run_local_droplets.py /path/to/new_data.nd2 \
+  --config droplet_focus_4xy.json --first 3
+```
+
+XY 0/1 map to Sample1 and XY 2/3 to Sample2. Use `--first all` for every timepoint. Each acquisition frame is read and released sequentially; only reduced reference images, cropped templates, masks and scalar tables persist. Measurements use original pixels without image warping or intensity rescaling. Per-droplet reports include Z, displacement and tracking quality; sample summaries weight XY fields equally and report valid counts. Old fixed-Z and explicitly selected BF-focus workflows remain supported.
+
+See [local instructions, focus/tracking definitions and QC](docs/LOCAL_MAC_JA.md). Actual experimental Cy5 tracking requires visual validation; the initial reference Z defaults to the middle candidate and can be set with `--reference-z`. Counts remain apparent 2D quantities, not whole-droplet 3D counts. Legacy scripts remain unchanged.
+
 ## 1) Input
 
 This repository provides two pipelines: **ND2** and **TIFF**.
